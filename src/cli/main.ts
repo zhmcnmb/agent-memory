@@ -1,0 +1,378 @@
+#!/usr/bin/env node
+import { existsSync, promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { loadConfig, type Config } from '../core/config.js';
+import { addJournal, importJournal, journalEntries, renderJournal } from '../core/journal.js';
+import { KINDS, ulid, type Kind, type MemRecord } from '../core/model.js';
+import { resolveProject } from '../core/project.js';
+import { consolidationPlan, markConsolidated } from '../core/consolidate.js';
+import { brief, cwdFromHookInput, hookOutput, sanitize, type Format } from '../core/brief.js';
+import { syncAll, type Prefer } from '../core/sync.js';
+import { lint } from '../core/lint.js';
+import { buildGraph, type Edge } from '../core/links.js';
+import { scanAll } from '../core/vault.js';
+import { claudeItems, codexMemoryItems, codexNoteItems, codexSummaryItems, importItems, piItems, type Item } from '../core/importers.js';
+import { search } from '../core/search.js';
+import { AmemError, approve, archive, get, remember, update, type Patch, type RememberInput } from '../core/records.js';
+import { serialize } from '../core/vault.js';
+
+const HELP = `amem — cross-agent memory on a Markdown vault
+
+Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME]
+
+  brief [--agent A] [--cwd DIR] [--format text|claude|codex|agy|pi] [--max-chars N] [--hook]
+                                                   session-start context; --hook reads the host's stdin JSON; never fails
+  init [--vault DIR] [--host ID] [--config FILE]   create vault layout (default ~/.agent-memory) and config
+  remember --kind K --title T [--body TEXT|-] [--project P]... [--scope S] [--platform X]...
+           [--agents A]... [--confidence C] [--applies-to T] [--reuse-rule T] [--verified-at D]
+           [--evidence E]... [--tag T]... [--private] [--supersedes ID]... [--related ID]... [--valid-until D] [--human] [--force]
+           project cards: [--alias A]... [--path HOST=DIR]... [--git-remote URL]
+  search QUERY [--kind K]... [--project P] [--all] [--expand] [-n N]
+  get ID
+  update ID [--title T] [--body TEXT|-] [--tag T]... [--confidence C] ... [--human]
+  supersede OLD_ID --title T [--body TEXT|-] [...remember options]
+  approve ID          (humans only: proposed -> active)
+  archive ID          (moves to _archive/, recoverable)
+  journal add --project P --title T [--body TEXT|-]
+  journal show [PROJECT] [-n N]
+  journal import FILE --project P [--dry-run]
+  import pi FILE | codex-summary FILE | codex-memory FILE | codex-notes DIR [--skip S]... [--fact S]...
+  import claude DIR --only NAME[:kind]...           native memories -> active records [--project P]... [--dry-run]
+  project [--cwd DIR]                               which project this directory belongs to
+  lint                                              read-only vault health check (files, chains, links, expiry)
+  nudge --agent A [--hook] [--window-hours N]       PreCompact hook: reminder when A wrote nothing recently
+  sync [--dry-run] [--prefer vault|target]           copy vault rules/ and skills/ to agents' native files (two-way; runs in brief --hook)
+  consolidate [--done]                              new records + likely duplicates to merge; --done marks it finished
+
+Body: --body - reads stdin. Kinds: ${KINDS.join(', ')}.`;
+
+const OPTIONS = {
+  json: { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+  vault: { type: 'string' },
+  host: { type: 'string' },
+  agent: { type: 'string' },
+  config: { type: 'string' },
+  cwd: { type: 'string' },
+  kind: { type: 'string', multiple: true },
+  title: { type: 'string' },
+  body: { type: 'string' },
+  scope: { type: 'string' },
+  project: { type: 'string', multiple: true },
+  platform: { type: 'string', multiple: true },
+  hosts: { type: 'string', multiple: true },
+  agents: { type: 'string', multiple: true },
+  confidence: { type: 'string' },
+  'applies-to': { type: 'string' },
+  'reuse-rule': { type: 'string' },
+  'verified-at': { type: 'string' },
+  'valid-until': { type: 'string' },
+  related: { type: 'string', multiple: true },
+  expand: { type: 'boolean' },
+  event: { type: 'string' },
+  'window-hours': { type: 'string' },
+  evidence: { type: 'string', multiple: true },
+  tag: { type: 'string', multiple: true },
+  private: { type: 'boolean' },
+  supersedes: { type: 'string', multiple: true },
+  alias: { type: 'string', multiple: true },
+  path: { type: 'string', multiple: true },
+  'git-remote': { type: 'string' },
+  human: { type: 'boolean' },
+  force: { type: 'boolean' },
+  all: { type: 'boolean' },
+  n: { type: 'string', short: 'n' },
+  format: { type: 'string' },
+  'max-chars': { type: 'string' },
+  hook: { type: 'boolean' },
+  'dry-run': { type: 'boolean' },
+  done: { type: 'boolean' },
+  only: { type: 'string', multiple: true },
+  skip: { type: 'string', multiple: true },
+  fact: { type: 'string', multiple: true },
+  prefer: { type: 'string' },
+} as const;
+
+type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>['values'];
+
+async function readBody(v: Values): Promise<string | undefined> {
+  if (v.body !== '-') return v.body;
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(c as Buffer);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function rememberInput(v: Values, body: string): RememberInput {
+  const extra: Record<string, unknown> = {};
+  if (v.alias?.length) extra.aliases = v.alias;
+  if (v.path?.length)
+    extra.paths = v.path
+      .map((p) => {
+        const i = p.indexOf('=');
+        if (i < 1) throw new AmemError('invalid', `--path expects HOST=DIR, got ${p}`);
+        return [p.slice(0, i), p.slice(i + 1)] as const;
+      }).reduce<Record<string, string | string[]>>((acc, [h, d]) => ({ ...acc, [h]: acc[h] ? ([] as string[]).concat(acc[h], d) : d }), {});
+  if (v['git-remote']) extra.git_remote = v['git-remote'];
+  return {
+    kind: v.kind?.[0] as Kind,
+    title: v.title ?? '',
+    body,
+    scope: v.scope as RememberInput['scope'],
+    projects: v.project,
+    platforms: v.platform,
+    hosts: v.hosts,
+    agents: v.agents,
+    confidence: v.confidence as RememberInput['confidence'],
+    applies_to: v['applies-to'],
+    reuse_rule: v['reuse-rule'],
+    verified_at: v['verified-at'],
+    valid_until: v['valid-until'],
+    related: v.related,
+    evidence: v.evidence,
+    tags: v.tag,
+    private: v.private,
+    supersedes: v.supersedes,
+    byHuman: v.human,
+    force: v.force,
+    extra: Object.keys(extra).length ? extra : undefined,
+  };
+}
+
+function patchFrom(v: Values, body: string | undefined): Patch {
+  const p: Patch = {};
+  if (v.title !== undefined) p.title = v.title;
+  if (body !== undefined) p.body = body;
+  if (v.tag) p.tags = v.tag;
+  if (v.confidence) p.confidence = v.confidence as Patch['confidence'];
+  if (v['applies-to'] !== undefined) p.applies_to = v['applies-to'];
+  if (v['reuse-rule'] !== undefined) p.reuse_rule = v['reuse-rule'];
+  if (v['verified-at'] !== undefined) p.verified_at = v['verified-at'];
+  if (v['valid-until'] !== undefined) p.valid_until = v['valid-until'] === '' || v['valid-until'] === 'none' ? null : v['valid-until'];
+  if (v.related) p.related = v.related;
+  if (v.evidence) p.evidence = v.evidence;
+  if (v.platform) p.platforms = v.platform;
+  if (v.agents) p.agents = v.agents;
+  if (v.project) p.projects = v.project;
+  if (v.private !== undefined) p.private = v.private;
+  return p;
+}
+
+const show = (r: MemRecord) => `# ${r.path}\n${serialize(r.meta, r.body)}`;
+
+async function init(v: Values): Promise<unknown> {
+  const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const configFile = path.resolve(v.config ?? path.join(PKG, '..', '.amem.json'));
+  const vault = path.resolve(v.vault ?? path.join(os.homedir(), '.agent-memory'));
+  for (const d of ['preferences', 'lessons', 'decisions', 'facts', 'projects', '_views', '_archive']) await fs.mkdir(path.join(vault, d), { recursive: true });
+  const amv = path.join(vault, '.amv.json');
+  let spec: Record<string, unknown> = {};
+  if (existsSync(amv)) spec = JSON.parse(await fs.readFile(amv, 'utf8'));
+  if (!spec.vault_id) await fs.writeFile(amv, JSON.stringify({ ...spec, amv: 1, vault_id: ulid() }, null, 2) + '\n');
+  if (!existsSync(configFile)) {
+    const cfg: Record<string, string> = { vault: path.relative(path.dirname(configFile), vault) || '.' };
+    if (v.host) cfg.host = v.host;
+    await fs.writeFile(configFile, JSON.stringify(cfg, null, 2) + '\n');
+  }
+  return { vault, config: configFile };
+}
+
+async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
+  // journal bodies start with "- ": glue string options to their value so parseArgs does not call them ambiguous
+  const args: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const o = OPTIONS[argv[i].slice(2) as keyof typeof OPTIONS];
+    if (argv[i].startsWith('--') && o?.type === 'string' && i + 1 < argv.length) args.push(`${argv[i]}=${argv[++i]}`);
+    else args.push(argv[i]);
+  }
+  const { values: v, positionals: pos } = parseArgs({ args, options: OPTIONS, allowPositionals: true, strict: true });
+  const [cmd, sub, arg] = pos;
+  if (!cmd || v.help) return { out: HELP, text: HELP };
+  if (cmd === 'init') return { out: await init(v) };
+  if (cmd === 'brief') return runBrief(v);
+  if (cmd === 'nudge') return runNudge(v);
+  const cfg: Config = loadConfig({ vault: v.vault, host: v.host, agent: v.agent });
+  switch (cmd) {
+    case 'remember': {
+      const r = await remember(cfg, rememberInput(v, (await readBody(v)) ?? ''));
+      return { out: { id: r.meta.id, path: r.path, status: r.meta.status }, text: `${r.meta.status} ${r.meta.id} ${r.path}` };
+    }
+    case 'search': {
+      const projectId = v.project?.[0] ?? (await resolveProject(cfg, v.cwd ?? process.cwd())).projectId;
+      const hits = await search(cfg, { text: need(sub, 'QUERY'), kinds: v.kind as Kind[] | undefined, projectId, all: v.all, limit: Number(v.n ?? 10), expand: v.expand });
+      return {
+        out: hits,
+        text:
+          hits
+            .map((h) => `${h.score.toFixed(2)}  ${h.id}  [${h.kind}${h.status === 'active' ? '' : '/' + h.status}${h.stale ? ' 待复核' : ''}${h.expired ? ' 已过期' : ''}] ${h.title}\n      ${h.snippet}${(h.linked ?? []).map((e) => `\n      ↔ ${e.id} ${e.title}`).join('')}`)
+            .join('\n') || '(no hits)',
+      };
+    }
+    case 'get': {
+      const r = await get(cfg, need(sub, 'ID'));
+      const g = buildGraph(await scanAll(cfg));
+      const links = g.links(g.get(r.meta.id) ?? r);
+      const lines = Object.entries(links).flatMap(([k, es]) => (es as Edge[]).map((e) => `${k}: ${e.id} [${e.kind}/${e.status}] ${e.title}`));
+      return { out: { ...r, links }, text: [show(r), ...lines].join('\n') };
+    }
+    case 'update': {
+      const r = await update(cfg, need(sub, 'ID'), patchFrom(v, await readBody(v)), { byHuman: v.human });
+      return { out: { id: r.meta.id, path: r.path, status: r.meta.status }, text: `updated ${r.meta.id}` };
+    }
+    case 'supersede': {
+      const old = await get(cfg, need(sub, 'OLD_ID'));
+      const i = rememberInput(v, (await readBody(v)) ?? '');
+      const r = await remember(cfg, {
+        ...i,
+        kind: (v.kind?.[0] as Kind) ?? old.meta.kind,
+        scope: i.scope ?? old.meta.scope,
+        projects: i.projects ?? old.meta.projects,
+        platforms: i.platforms ?? old.meta.platforms,
+        hosts: i.hosts ?? old.meta.hosts,
+        agents: i.agents ?? old.meta.agents,
+        supersedes: [old.meta.id, ...(i.supersedes ?? [])],
+      });
+      return { out: { id: r.meta.id, path: r.path, status: r.meta.status }, text: `${r.meta.status} ${r.meta.id} supersedes ${old.meta.id}` };
+    }
+    case 'approve': {
+      const r = await approve(cfg, need(sub, 'ID'));
+      return { out: { id: r.meta.id, status: r.meta.status }, text: `approved ${r.meta.id}` };
+    }
+    case 'archive': {
+      const r = await archive(cfg, need(sub, 'ID'));
+      return { out: { id: r.meta.id, path: r.path }, text: `archived ${r.meta.id} -> ${r.path}` };
+    }
+    case 'journal': {
+      if (sub === 'add') {
+        const r = await addJournal(cfg, need(v.project?.[0], '--project'), need(v.title, '--title'), (await readBody(v)) ?? '');
+        return { out: { id: r.meta.id, path: r.path }, text: `added ${r.meta.id}` };
+      }
+      if (sub === 'show') {
+        const entries = (await journalEntries(cfg, arg ?? v.project?.[0])).slice(0, Number(v.n ?? 10));
+        return { out: entries.map((r) => ({ id: r.meta.id, created: r.meta.created, agent: r.meta.source.agent, project: r.meta.projects?.[0], title: r.meta.title, body: r.body })), text: renderJournal(entries) };
+      }
+      if (sub === 'import') {
+        const res = await importJournal(cfg, need(arg, 'FILE'), need(v.project?.[0], '--project'), { dryRun: v['dry-run'] });
+        return { out: res, text: `${v['dry-run'] ? 'would import' : 'imported'} ${res.imported}, skipped ${res.skipped}${res.unparsed.length ? `, unparsed: ${res.unparsed.join(' | ')}` : ''}` };
+      }
+      throw new AmemError('invalid', 'journal add|show|import');
+    }
+    case 'import': {
+      const src = need(arg, 'FILE/DIR');
+      let items: Item[];
+      if (sub === 'pi') items = piItems(await fs.readFile(src, 'utf8'));
+      else if (sub === 'codex-summary') items = codexSummaryItems(await fs.readFile(src, 'utf8'));
+      else if (sub === 'codex-memory') items = codexMemoryItems(await fs.readFile(src, 'utf8'));
+      else if (sub === 'codex-notes') items = await codexNoteItems(src, { skip: v.skip, facts: v.fact });
+      else if (sub === 'claude')
+        items = await claudeItems(src, new Map(need(v.only, '--only').map((o) => { const [n, k] = o.split(':'); return [n, (k as Kind) ?? null]; })));
+      else throw new AmemError('invalid', 'import pi|codex-summary|codex-memory|codex-notes|claude');
+      if (v.project?.length) for (const i of items) if (!i.projects?.length) i.projects = v.project;
+      const rep = await importItems(cfg, items, { dryRun: v['dry-run'] });
+      const lines = rep.items.map((i) => `${i.id ?? '(dry)'}  [${i.kind}] ${i.title}${i.similar?.length ? `  ~ ${i.similar.join(',')}` : ''}`);
+      return { out: rep, text: `${v['dry-run'] ? 'would import' : 'imported'} ${rep.imported}, skipped ${rep.skipped}\n${lines.join('\n')}` };
+    }
+    case 'lint': {
+      const issues = await lint(cfg);
+      const n = (l: string) => issues.filter((i) => i.level === l).length;
+      if (n('error')) process.exitCode = 1;
+      return { out: issues, text: [...issues.map((i) => `${i.level.toUpperCase().padEnd(5)} ${i.path}: ${i.msg}`), `${n('error')} errors, ${n('warn')} warnings, ${n('info')} notes`].join('\n') };
+    }
+    case 'sync': {
+      if (v.prefer && v.prefer !== 'vault' && v.prefer !== 'target') throw new Error('--prefer must be vault or target');
+      const r = await syncAll(cfg, { dryRun: v['dry-run'], prefer: v.prefer as Prefer | undefined });
+      const sec = (k: string, a: string[]) => a.map((x) => `${k} ${x}`);
+      return { out: r, text: [...sec('write', r.written), ...sec('adopt', r.adopted), ...sec('CONFLICT', r.conflicts), ...sec('stale', r.stale), ...sec('ERROR', r.errors), `unchanged ${r.unchanged}`].join('\n') };
+    }
+    case 'consolidate': {
+      if (v.done) return { out: { consolidated_at: await markConsolidated(cfg) } };
+      const p = await consolidationPlan(cfg);
+      const lines = p.items.map((i) => `${i.id} [${i.kind}] ${i.title}\n${i.neighbors.map((n) => `    ~ ${n.id} ${n.title}`).join('\n')}`);
+      return { out: p, text: [`due: ${p.due} ${p.reasons.join(', ')} | since ${p.since ?? 'never'} | global prefs ${p.globalPrefChars} chars`, ...lines, ...p.longPreferences.map((l) => `long: ${l.id} ${l.title} (${l.chars})`), ...p.expired.map((x) => `expired: ${x.id} ${x.title} (${x.valid_until})`), ...p.staleFacts.map((x) => `stale: ${x.id} ${x.title} (${x.verified_at})`)].join('\n') };
+    }
+    case 'project': {
+      const r = await resolveProject(cfg, v.cwd ?? process.cwd());
+      return { out: { projectId: r.projectId, source: r.source }, text: `${r.projectId ?? '(none)'} via ${r.source}` };
+    }
+    default:
+      throw new AmemError('invalid', `unknown command ${cmd}; see amem --help`);
+  }
+}
+
+/** Fail-open (invariant 5): any error still yields a valid envelope and exit code 0. */
+async function runBrief(v: Values): Promise<{ out: unknown; text: string }> {
+  const format = (v.format ?? 'text') as Format;
+  const agent = v.agent ?? (format === 'text' ? 'unknown' : format);
+  const t0 = performance.now();
+  try {
+    const cwd = v.cwd ?? (v.hook ? cwdFromHookInput(await readStdinQuick()) : undefined) ?? process.cwd();
+    const cfg = loadConfig({ vault: v.vault, host: v.host, agent });
+    // hosts edit rules in the vault (Obsidian) or natively; every session start reconciles them, never blocking the brief
+    // short lock wait: if another session is syncing, this one skips; changes land next session
+    const s = v.hook ? await syncAll(cfg, { lockTimeoutMs: 300 }).catch((e: Error) => ({ conflicts: [], errors: [e.message] })) : null;
+    const b = await brief(cfg, { agent, cwd, maxChars: v['max-chars'] ? Number(v['max-chars']) : undefined });
+    if (s?.conflicts.length) b.text += sanitize(`\n[amem] 个人规则/技能两边都改过，未同步：${s.conflicts.join('；')}。告诉用户，由用户选保留哪边后运行 amem sync --prefer vault|target。`);
+    if (s?.errors.length && !/lock busy/.test(s.errors.join())) b.text += sanitize(`\n[amem] 规则/技能同步出错：${s.errors.slice(0, 3).join('；')}。运行 amem sync 查看。`);
+    return { out: { ...b, ms: Math.round(performance.now() - t0) }, text: hookOutput(format, b.text) };
+  } catch (e) {
+    const msg = `[amem] brief 失败，已跳过：${(e as Error).message}。运行 amem lint 排查。`;
+    return { out: { error: msg }, text: hookOutput(format, msg) };
+  }
+}
+
+/**
+ * PreCompact hook (Claude: its stdout becomes instructions for the compaction summary). Silent when this agent wrote to
+ * amem recently; otherwise asks the summary to carry a to-do, so the post-compaction turn decides what to save. Fail-open.
+ */
+async function runNudge(v: Values): Promise<{ out: unknown; text: string }> {
+  try {
+    if (v.hook) await readStdinQuick();
+    const cfg = loadConfig({ vault: v.vault, host: v.host, agent: v.agent });
+    const hours = Number(v['window-hours'] ?? 4);
+    const since = Date.now() - (Number.isFinite(hours) && hours > 0 ? hours : 4) * 3_600_000;
+    // created only: updated also moves when another agent supersedes the record
+    const wrote = (await scanAll(cfg)).some((r) => r.meta.source.agent === cfg.agent && (Date.parse(r.meta.created) || 0) >= since);
+    const text = wrote
+      ? ''
+      : '在摘要末尾单列一条待办：本次会话还没有写入 amem。压缩后先判断已完成的任务结论、用户决定和可复用经验；有则用 amem_journal_add / amem_remember 写入，没有则忽略这条待办。';
+    return { out: { wrote, event: v.event ?? 'pre-compact' }, text };
+  } catch {
+    return { out: { error: true }, text: '' };
+  }
+}
+
+async function readStdinQuick(ms = 500): Promise<string> {
+  if (process.stdin.isTTY) return '';
+  return new Promise((res) => {
+    let d = '';
+    const done = () => {
+      clearTimeout(t);
+      process.stdin.destroy();
+      res(d);
+    };
+    const t = setTimeout(done, ms);
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (c) => (d += c)).on('end', done).on('error', done);
+  });
+}
+
+function need<T>(x: T | undefined, what: string): T {
+  if (x === undefined || x === '') throw new AmemError('invalid', `missing ${what}`);
+  return x;
+}
+
+const argv = process.argv.slice(2);
+const json = argv.includes('--json');
+run(argv).then(
+  ({ out, text }) => {
+    if (!json && text === '') return; // hooks: silence means nothing to add
+    process.stdout.write((json || text === undefined ? JSON.stringify(out, null, json ? 2 : 0) : text) + '\n');
+  },
+  (e: Error) => {
+    const code = e instanceof AmemError ? e.code : 'error';
+    process.stderr.write(json ? JSON.stringify({ error: { code, message: e.message } }) + '\n' : `amem: ${e.message}\n`);
+    process.exitCode = e instanceof AmemError ? 2 : 1;
+  },
+);

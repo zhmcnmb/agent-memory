@@ -1,0 +1,30 @@
+{
+  "name": "amem",
+  "version": "0.0.1",
+  "description": "Cross-agent long-term memory on a plain Markdown (Obsidian) vault",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "amem": "dist/cli/main.js",
+    "amem-mcp": "dist/mcp/server.js"
+  },
+  "files": [
+    "dist",
+    "adapters"
+  ],
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "tsc -p . && vitest run"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
