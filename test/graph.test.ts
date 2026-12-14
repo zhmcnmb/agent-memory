@@ -68,5 +68,18 @@ describe('graph, expiry, lint', () => {
       expect.objectContaining({ level: 'warn', msg: 'broken link [[不存在的笔记]]' }),
       expect.objectContaining({ level: 'info', msg: expect.stringMatching(/^expired 2020-01-01/) }),
     ]));
+
+    // lint also reports corrupt .amv.json, broken rules frontmatter, and sync conflict copies in skills/
+    writeFileSync(path.join(cfg.vault, '.amv.json'), '{invalid');
+    mkdirSync(path.join(cfg.vault, 'rules'), { recursive: true });
+    writeFileSync(path.join(cfg.vault, 'rules', 'bad.md'), '---\ntargets: [unclosed\n---\nx\n');
+    mkdirSync(path.join(cfg.vault, 'skills', 'demo'), { recursive: true });
+    writeFileSync(path.join(cfg.vault, 'skills', 'demo', 'SKILL (1).md'), 'conflict');
+    const managed = await lint(cfg);
+    expect(managed).toEqual(expect.arrayContaining([
+      expect.objectContaining({ level: 'error', path: '.amv.json' }),
+      expect.objectContaining({ level: 'error', path: 'rules/bad.md' }),
+      expect.objectContaining({ level: 'warn', path: 'skills/demo/SKILL (1).md' }),
+    ]));
   });
 });

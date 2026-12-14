@@ -1,0 +1,5 @@
+# Add to ~/.codex/config.toml
+[mcp_servers.amem]
+command = "amem-mcp"
+args = ["--agent", "codex"]
+default_tools_approval_mode = "approve"

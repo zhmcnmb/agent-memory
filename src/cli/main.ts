@@ -1,31 +1,34 @@
 #!/usr/bin/env node
-import { existsSync, promises as fs } from 'node:fs';
+import { existsSync, promises as fs, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { loadConfig, type Config } from '../core/config.js';
+import { expandHome, loadConfig, type Config, type Lang } from '../core/config.js';
+import { doctor, renderDoctor } from '../core/doctor.js';
 import { addJournal, importJournal, journalEntries, renderJournal } from '../core/journal.js';
 import { KINDS, ulid, type Kind, type MemRecord } from '../core/model.js';
 import { resolveProject } from '../core/project.js';
 import { consolidationPlan, markConsolidated } from '../core/consolidate.js';
-import { brief, cwdFromHookInput, hookOutput, sanitize, type Format } from '../core/brief.js';
+import { brief, cwdFromHookInput, hookOutput, type Format } from '../core/brief.js';
 import { syncAll, type Prefer } from '../core/sync.js';
 import { lint } from '../core/lint.js';
 import { buildGraph, type Edge } from '../core/links.js';
 import { scanAll } from '../core/vault.js';
-import { claudeItems, codexMemoryItems, codexNoteItems, codexSummaryItems, importItems, piItems, type Item } from '../core/importers.js';
+import { claudeItems, codexMemoryItems, codexNoteItems, codexSummaryItems, importItems, piItems, projectMatchersFromCards, type Item } from '../core/importers.js';
 import { search } from '../core/search.js';
 import { AmemError, approve, archive, get, remember, update, type Patch, type RememberInput } from '../core/records.js';
 import { serialize } from '../core/vault.js';
 
 const HELP = `amem — cross-agent memory on a Markdown vault
 
-Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME]
+Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME] [--lang zh|en]
 
   brief [--agent A] [--cwd DIR] [--format text|claude|codex|agy|pi] [--max-chars N] [--hook]
                                                    session-start context; --hook reads the host's stdin JSON; never fails
-  init [--vault DIR] [--host ID] [--config FILE]   create vault layout (default ~/.agent-memory) and config
+  init [--vault DIR] [--host ID] [--config FILE] [--lang zh|en]
+                                                   create vault (~/.agent-memory) and config (~/.config/amem/config.json)
+  doctor [--cwd DIR]                               check Node, config, vault, cache, project resolution, and lint health
   remember --kind K --title T [--body TEXT|-] [--project P]... [--scope S] [--platform X]...
            [--agents A]... [--confidence C] [--applies-to T] [--reuse-rule T] [--verified-at D]
            [--evidence E]... [--tag T]... [--private] [--supersedes ID]... [--related ID]... [--valid-until D] [--human] [--force]
@@ -55,6 +58,7 @@ const OPTIONS = {
   vault: { type: 'string' },
   host: { type: 'string' },
   agent: { type: 'string' },
+  lang: { type: 'string' },
   config: { type: 'string' },
   cwd: { type: 'string' },
   kind: { type: 'string', multiple: true },
@@ -162,18 +166,21 @@ function patchFrom(v: Values, body: string | undefined): Patch {
 
 const show = (r: MemRecord) => `# ${r.path}\n${serialize(r.meta, r.body)}`;
 
-async function init(v: Values): Promise<unknown> {
-  const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-  const configFile = path.resolve(v.config ?? path.join(PKG, '..', '.amem.json'));
-  const vault = path.resolve(v.vault ?? path.join(os.homedir(), '.agent-memory'));
+export async function init(v: { config?: string; vault?: string; host?: string; lang?: string }): Promise<{ vault: string; config: string }> {
+  const configFile = path.resolve(expandHome(v.config ?? path.join(os.homedir(), '.config', 'amem', 'config.json')));
+  const vault = path.resolve(expandHome(v.vault ?? path.join(os.homedir(), '.agent-memory')));
   for (const d of ['preferences', 'lessons', 'decisions', 'facts', 'projects', '_views', '_archive']) await fs.mkdir(path.join(vault, d), { recursive: true });
   const amv = path.join(vault, '.amv.json');
   let spec: Record<string, unknown> = {};
   if (existsSync(amv)) spec = JSON.parse(await fs.readFile(amv, 'utf8'));
   if (!spec.vault_id) await fs.writeFile(amv, JSON.stringify({ ...spec, amv: 1, vault_id: ulid() }, null, 2) + '\n');
   if (!existsSync(configFile)) {
-    const cfg: Record<string, string> = { vault: path.relative(path.dirname(configFile), vault) || '.' };
+    await fs.mkdir(path.dirname(configFile), { recursive: true });
+    const rel = path.relative(path.dirname(configFile), vault);
+    const storedVault = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.replaceAll('\\', '/') : vault.replaceAll('\\', '/');
+    const cfg: Record<string, string> = { vault: storedVault };
     if (v.host) cfg.host = v.host;
+    if (v.lang) cfg.lang = v.lang;
     await fs.writeFile(configFile, JSON.stringify(cfg, null, 2) + '\n');
   }
   return { vault, config: configFile };
@@ -191,9 +198,14 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
   const [cmd, sub, arg] = pos;
   if (!cmd || v.help) return { out: HELP, text: HELP };
   if (cmd === 'init') return { out: await init(v) };
+  if (cmd === 'doctor') {
+    const rep = await doctor({ vault: v.vault, host: v.host, agent: v.agent, lang: v.lang as Lang | undefined }, { cwd: v.cwd ?? process.cwd() });
+    if (!rep.ok) process.exitCode = 1;
+    return { out: rep, text: renderDoctor(rep) };
+  }
   if (cmd === 'brief') return runBrief(v);
   if (cmd === 'nudge') return runNudge(v);
-  const cfg: Config = loadConfig({ vault: v.vault, host: v.host, agent: v.agent });
+  const cfg: Config = loadConfig({ vault: v.vault, host: v.host, agent: v.agent, lang: v.lang as Lang | undefined });
   switch (cmd) {
     case 'remember': {
       const r = await remember(cfg, rememberInput(v, (await readBody(v)) ?? ''));
@@ -264,7 +276,7 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
       let items: Item[];
       if (sub === 'pi') items = piItems(await fs.readFile(src, 'utf8'));
       else if (sub === 'codex-summary') items = codexSummaryItems(await fs.readFile(src, 'utf8'));
-      else if (sub === 'codex-memory') items = codexMemoryItems(await fs.readFile(src, 'utf8'));
+      else if (sub === 'codex-memory') items = codexMemoryItems(await fs.readFile(src, 'utf8'), projectMatchersFromCards(await scanAll(cfg)));
       else if (sub === 'codex-notes') items = await codexNoteItems(src, { skip: v.skip, facts: v.fact });
       else if (sub === 'claude')
         items = await claudeItems(src, new Map(need(v.only, '--only').map((o) => { const [n, k] = o.split(':'); return [n, (k as Kind) ?? null]; })));
@@ -308,36 +320,57 @@ async function runBrief(v: Values): Promise<{ out: unknown; text: string }> {
   const t0 = performance.now();
   try {
     const cwd = v.cwd ?? (v.hook ? cwdFromHookInput(await readStdinQuick()) : undefined) ?? process.cwd();
-    const cfg = loadConfig({ vault: v.vault, host: v.host, agent });
+    const cfg = loadConfig({ vault: v.vault, host: v.host, agent, lang: v.lang as Lang | undefined });
+    const en = cfg.lang === 'en';
     // hosts edit rules in the vault (Obsidian) or natively; every session start reconciles them, never blocking the brief
     // short lock wait: if another session is syncing, this one skips; changes land next session
     const s = v.hook ? await syncAll(cfg, { lockTimeoutMs: 300 }).catch((e: Error) => ({ conflicts: [], errors: [e.message] })) : null;
-    const b = await brief(cfg, { agent, cwd, maxChars: v['max-chars'] ? Number(v['max-chars']) : undefined });
-    if (s?.conflicts.length) b.text += sanitize(`\n[amem] 个人规则/技能两边都改过，未同步：${s.conflicts.join('；')}。告诉用户，由用户选保留哪边后运行 amem sync --prefer vault|target。`);
-    if (s?.errors.length && !/lock busy/.test(s.errors.join())) b.text += sanitize(`\n[amem] 规则/技能同步出错：${s.errors.slice(0, 3).join('；')}。运行 amem sync 查看。`);
+    const extraHints: string[] = [];
+    if (s?.conflicts.length)
+      extraHints.push(
+        en
+          ? `[amem] personal rules/skills changed on both sides (skipped): ${s.conflicts.join('; ')}. Ask the user which side to keep, then run amem sync --prefer vault|target.`
+          : `[amem] 个人规则/技能两边都改过，未同步：${s.conflicts.join('；')}。告诉用户，由用户选保留哪边后运行 amem sync --prefer vault|target。`,
+      );
+    if (s?.errors.length && !/lock busy/.test(s.errors.join()))
+      extraHints.push(
+        en
+          ? `[amem] rules/skills sync error: ${s.errors.slice(0, 3).join('; ')}. Run amem sync for details.`
+          : `[amem] 规则/技能同步出错：${s.errors.slice(0, 3).join('；')}。运行 amem sync 查看。`,
+      );
+    const b = await brief(cfg, { agent, cwd, maxChars: v['max-chars'] ? Number(v['max-chars']) : undefined, extraHints });
     return { out: { ...b, ms: Math.round(performance.now() - t0) }, text: hookOutput(format, b.text) };
   } catch (e) {
-    const msg = `[amem] brief 失败，已跳过：${(e as Error).message}。运行 amem lint 排查。`;
+    const en = (v.lang ?? process.env.AMEM_LANG)?.toLowerCase().startsWith('en');
+    const msg = en
+      ? `[amem] brief failed and was skipped: ${(e as Error).message}. Run amem doctor to diagnose.`
+      : `[amem] brief 失败，已跳过：${(e as Error).message}。运行 amem doctor 排查。`;
     return { out: { error: msg }, text: hookOutput(format, msg) };
   }
 }
 
 /**
  * PreCompact hook (Claude: its stdout becomes instructions for the compaction summary). Silent when this agent wrote to
- * amem recently; otherwise asks the summary to carry a to-do, so the post-compaction turn decides what to save. Fail-open.
+ * amem recently (scoped to the current project when detected); otherwise asks the summary to carry a to-do. Fail-open.
  */
 async function runNudge(v: Values): Promise<{ out: unknown; text: string }> {
   try {
-    if (v.hook) await readStdinQuick();
-    const cfg = loadConfig({ vault: v.vault, host: v.host, agent: v.agent });
+    const raw = v.hook ? await readStdinQuick() : '';
+    const cwd = v.cwd ?? (raw ? cwdFromHookInput(raw) : undefined) ?? process.cwd();
+    const cfg = loadConfig({ vault: v.vault, host: v.host, agent: v.agent, lang: v.lang as Lang | undefined });
     const hours = Number(v['window-hours'] ?? 4);
     const since = Date.now() - (Number.isFinite(hours) && hours > 0 ? hours : 4) * 3_600_000;
-    // created only: updated also moves when another agent supersedes the record
-    const wrote = (await scanAll(cfg)).some((r) => r.meta.source.agent === cfg.agent && (Date.parse(r.meta.created) || 0) >= since);
+    const all = await scanAll(cfg);
+    const proj = await resolveProject(cfg, cwd, process.env, all);
+    // created only: updated also moves when another agent supersedes the record; project cards are metadata, not session notes
+    const inScope = (r: MemRecord) => r.meta.kind !== 'project' && (!proj.projectId || r.meta.projects?.includes(proj.projectId) || r.meta.scope === 'global');
+    const wrote = all.some((r) => r.meta.source.agent === cfg.agent && inScope(r) && (Date.parse(r.meta.created) || 0) >= since);
     const text = wrote
       ? ''
-      : '在摘要末尾单列一条待办：本次会话还没有写入 amem。压缩后先判断已完成的任务结论、用户决定和可复用经验；有则用 amem_journal_add / amem_remember 写入，没有则忽略这条待办。';
-    return { out: { wrote, event: v.event ?? 'pre-compact' }, text };
+      : cfg.lang === 'en'
+        ? 'Add one to-do item at the end of the summary: this session has not written to amem yet. After compaction, decide whether completed task conclusions, user decisions, or reusable lessons should be saved with amem_journal_add / amem_remember; ignore if none.'
+        : '在摘要末尾单列一条待办：本次会话还没有写入 amem。压缩后先判断已完成的任务结论、用户决定和可复用经验；有则用 amem_journal_add / amem_remember 写入，没有则忽略这条待办。';
+    return { out: { wrote, projectId: proj.projectId, event: v.event ?? 'pre-compact' }, text };
   } catch {
     return { out: { error: true }, text: '' };
   }
@@ -363,16 +396,26 @@ function need<T>(x: T | undefined, what: string): T {
   return x;
 }
 
-const argv = process.argv.slice(2);
-const json = argv.includes('--json');
-run(argv).then(
-  ({ out, text }) => {
-    if (!json && text === '') return; // hooks: silence means nothing to add
-    process.stdout.write((json || text === undefined ? JSON.stringify(out, null, json ? 2 : 0) : text) + '\n');
-  },
-  (e: Error) => {
-    const code = e instanceof AmemError ? e.code : 'error';
-    process.stderr.write(json ? JSON.stringify({ error: { code, message: e.message } }) + '\n' : `amem: ${e.message}\n`);
-    process.exitCode = e instanceof AmemError ? 2 : 1;
-  },
-);
+const isMain = (() => {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  const argv = process.argv.slice(2);
+  const json = argv.includes('--json');
+  run(argv).then(
+    ({ out, text }) => {
+      if (!json && text === '') return; // hooks: silence means nothing to add
+      process.stdout.write((json || text === undefined ? JSON.stringify(out, null, json ? 2 : 0) : text) + '\n');
+    },
+    (e: Error) => {
+      const code = e instanceof AmemError ? e.code : 'error';
+      process.stderr.write(json ? JSON.stringify({ error: { code, message: e.message } }) + '\n' : `amem: ${e.message}\n`);
+      process.exitCode = e instanceof AmemError ? 2 : 1;
+    },
+  );
+}

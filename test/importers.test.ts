@@ -3,8 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { Config } from '../src/core/config.js';
-import { claudeItems, clause, codexMemoryItems, codexSummaryItems, importItems, piItems } from '../src/core/importers.js';
-import { get } from '../src/core/records.js';
+import { claudeItems, clause, codexMemoryItems, codexSummaryItems, importItems, piItems, projectMatchersFromCards } from '../src/core/importers.js';
+import { get, remember } from '../src/core/records.js';
+import { scanAll } from '../src/core/vault.js';
 
 function setup(agent: string): Config {
   const root = mkdtempSync(path.join(os.tmpdir(), 'amem-i-'));
@@ -35,6 +36,16 @@ describe('importers', () => {
     expect(a.created).toMatch(/^2026-11-20T12:00:00/);
     expect(a.body).toMatch(/^压测门禁。\n\n\*\*任务：\*\*\n- Task 1: 压测, success\n\n## Reusable knowledge\n\n- 基准样本/);
     expect(b.projects).toEqual([]);
+  });
+
+  it('builds Codex project matchers automatically from vault project cards and aliases', async () => {
+    const cfg = setup('codex');
+    await remember(cfg, { kind: 'project', title: 'alpha-service', body: '', extra: { aliases: ['缓存服务'] } });
+    await remember(cfg, { kind: 'project', title: 'demo-app', body: '' });
+    const matchers = projectMatchersFromCards(await scanAll(cfg));
+    const md = '# Task Group: 缓存服务限流\n\napplies_to: cwd=/workspace/demo-app\n\n## Reusable knowledge\n\n- 加令牌桶。\n';
+    const [item] = codexMemoryItems(md, matchers);
+    expect(item.projects).toEqual(['alpha-service', 'demo-app']);
   });
 
   it('imports as active, redacts, flags cross-source similars, and is idempotent', async () => {

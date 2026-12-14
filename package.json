@@ -3,6 +3,23 @@
   "version": "0.0.1",
   "description": "Cross-agent long-term memory on a plain Markdown (Obsidian) vault",
   "license": "MIT",
+  "homepage": "https://github.com/zhmcnmb/agent-memory#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhmcnmb/agent-memory.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zhmcnmb/agent-memory/issues"
+  },
+  "keywords": [
+    "ai-agent",
+    "mcp",
+    "memory",
+    "obsidian",
+    "markdown",
+    "claude-code",
+    "codex"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -13,7 +30,8 @@
   },
   "files": [
     "dist",
-    "adapters"
+    "adapters",
+    "examples"
   ],
   "scripts": {
     "build": "tsc -p .",

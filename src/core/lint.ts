@@ -14,6 +14,17 @@ const CONFLICT_COPY = /sync-conflict|\.conflict|\(conflict| \(\d+\)\.md$/i;
 export async function lint(cfg: Pick<Config, 'vault'>): Promise<Issue[]> {
   const issues: Issue[] = [];
   const add = (level: Issue['level'], p: string, msg: string) => issues.push({ level, path: p, msg });
+  // check .amv.json validity when present
+  const amvPath = path.join(cfg.vault, '.amv.json');
+  try {
+    const raw = await fs.readFile(amvPath, 'utf8');
+    const j = JSON.parse(raw);
+    if (!j || typeof j !== 'object' || Array.isArray(j)) add('error', '.amv.json', 'must be a JSON object');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') add('error', '.amv.json', `unreadable: ${(e as Error).message}`);
+  }
+  // check rules/ frontmatter and conflict copies under rules/ and skills/
+  await lintManagedDirs(cfg.vault, add);
   const recs: MemRecord[] = [];
   for (const rel of await listFiles(cfg.vault, { archive: true })) {
     if (CONFLICT_COPY.test(path.basename(rel))) add('warn', rel, 'looks like a sync conflict copy: merge it into the original and remove it');
@@ -59,4 +70,31 @@ export async function lint(cfg: Pick<Config, 'vault'>): Promise<Issue[]> {
   }
   const order = { error: 0, warn: 1, info: 2 };
   return issues.sort((a, b) => order[a.level] - order[b.level] || a.path.localeCompare(b.path));
+}
+
+async function lintManagedDirs(vault: string, add: (level: Issue['level'], p: string, msg: string) => void): Promise<void> {
+  const walk = async (dir: string, rel: string, checkRuleFm: boolean): Promise<void> => {
+    const ents = await fs.readdir(dir, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === 'ENOENT') return [];
+      throw e;
+    });
+    for (const ent of ents) {
+      const r = `${rel}/${ent.name}`;
+      if (ent.isDirectory()) {
+        if (ent.name === '__pycache__' || ent.name === 'node_modules' || ent.name === '.git') continue;
+        await walk(path.join(dir, ent.name), r, false);
+      } else if (ent.isFile()) {
+        if (CONFLICT_COPY.test(ent.name)) add('warn', r, 'looks like a sync conflict copy: merge it into the original and remove it');
+        if (checkRuleFm && ent.name.endsWith('.md')) {
+          try {
+            parse(await fs.readFile(path.join(dir, ent.name), 'utf8'));
+          } catch (e) {
+            add('error', r, `unreadable rule frontmatter: ${(e as Error).message}`);
+          }
+        }
+      }
+    }
+  };
+  await walk(path.join(vault, 'rules'), 'rules', true);
+  await walk(path.join(vault, 'skills'), 'skills', false);
 }

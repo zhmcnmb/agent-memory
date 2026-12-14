@@ -1,13 +1,15 @@
 # amem
 
+中文 | [English](README.en.md)
+
 基于纯 Markdown（Obsidian）仓库的跨 AI Agent 长期记忆层。
 
 `amem` 将不同编程 Agent（如 Claude Code、Codex、Antigravity、Pi 等）的长期偏好、排错经验、技术决策、环境事实与项目日志统一沉淀到一个本地纯文本 Markdown vault 中，通过 CLI、stdio MCP Server 和会话 Hook 实现跨工具、跨机器共享上下文。
 
 ## 核心特性
 
-- **纯文本真源**：所有记忆以带 YAML frontmatter 的 Markdown 文件保存，可直接用 Obsidian 浏览、编辑与查看 `[[wikilink]]` 关联图谱，零外部数据库依赖。
-- **开场上下文注入（`brief`）**：按当前工作目录自动识别项目，将有效偏好、最近项目日志与相关记忆索引按字符预算裁剪后注入会话，并支持 Claude / Codex / Antigravity / Pi 的 Hook 封装格式（失败自动降级，退出码保持 0）。
+- **纯文本真源**：所有记忆以带 YAML frontmatter 的 Markdown 文件保存，可直接用 Obsidian 浏览、编辑与查看 `[[wikilink]]` 关联图谱，零外部数据库依赖；即便在 Obsidian 中手工重命名文件仍可通过 frontmatter `id` 定位。
+- **开场上下文注入（`brief`）**：按当前工作目录自动识别项目，将有效偏好、最近项目日志与相关记忆索引按字符预算裁剪后注入会话，支持中英文输出（`lang: "zh" | "en"`）及 Claude / Codex / Antigravity / Pi 的 Hook 封装格式（失败自动降级，退出码保持 0）。
 - **内置中英文 BM25 检索**：中文按单字 + 双字切分、英文按词切分，支持跨词序匹配、项目加权、过期/陈旧事实标记、1 跳图谱扩展与写入去重提示。
 - **最小权限与安全边界**：
   - 写入前扫描并拦截高置信度密钥（API Key、Token、私钥、数据库连接密码等），导入与注入时自动脱敏；
@@ -15,7 +17,7 @@
   - 注入内容自动转义框架标签并清理不可见控制字符；
   - MCP 层只追加不删除，Agent 只能修改自己写入的记录，修订他人记录或已批准偏好需走 `supersede` 保留历史链。
 - **多主机与并发安全**：记录文件名嵌入主机名与 ULID 避免同步冲突；跨进程原子目录锁保存在主机本地缓存目录，不进入同步 vault；写入采用临时文件原子替换并兼容 Windows 重试。
-- **规则与技能双向同步（`sync`）**：支持以 vault 内的 `rules/` 和 `skills/` 为源头，与各主机原生规则/技能文件按内容哈希做双向对账，双端同时改动时停止覆盖并提示冲突。
+- **规则与技能双向同步（`sync`）**：支持以 vault 内的 `rules/` 和 `skills/` 为源头，与各主机原生规则/技能文件按内容哈希做双向对账（支持 `~/` 路径展开与文本文件 LF/BOM 规范化），双端同时改动时停止覆盖并提示冲突。
 
 ## 环境要求
 
@@ -39,23 +41,30 @@ npm link
 ### 1. 初始化 Vault 与配置
 
 ```bash
-amem init --vault ~/.agent-memory --config ~/.config/amem/config.json --host my-host
+amem init --host my-host
+amem doctor
 ```
 
-配置文件示例（`~/.config/amem/config.json`）：
+`amem init` 默认创建 `~/.agent-memory`（vault）与 `~/.config/amem/config.json`（配置文件）；也可通过 `--vault`、`--config`、`--lang en` 自定义。
+
+配置文件示例（见 [examples/config.json](examples/config.json)）：
 
 ```json
 {
-  "vault": "/path/to/.agent-memory",
-  "host": "my-host"
+  "vault": "~/.agent-memory",
+  "host": "my-host",
+  "lang": "zh"
 }
 ```
 
-配置读取优先级：CLI 参数 → 环境变量（`AMEM_CONFIG` / `AMEM_VAULT` / `AMEM_CACHE` / `AMEM_HOST` / `AMEM_AGENT`）→ `~/.config/amem/config.json` → `<package>/../.amem.json` → 默认值（缓存目录默认 `~/.cache/amem`）。
+配置读取优先级：CLI 参数 → 环境变量（`AMEM_CONFIG` / `AMEM_VAULT` / `AMEM_CACHE` / `AMEM_HOST` / `AMEM_AGENT` / `AMEM_LANG`）→ `~/.config/amem/config.json` → `<package>/../.amem.json` → 默认值（缓存目录默认 `~/.cache/amem`，语言默认 `zh`）。
 
 ### 2. 常用 CLI 命令
 
 ```bash
+# 环境与仓库健康体检（Node、配置、vault、缓存、项目识别、lint）
+amem doctor
+
 # 查看当前会话开场上下文
 amem brief --agent codex --cwd /path/to/project
 
@@ -77,33 +86,32 @@ amem supersede <OLD_ID> --title "新标题" --body "修订后的结论"
 amem consolidate
 amem consolidate --done
 
-# 只读健康检查（断链、重复 ID、状态/位置不一致、同步冲突副本等）
+# 只读健康检查（断链、重复 ID、状态/位置不一致、.amv.json、规则与冲突副本）
 amem lint
 
 # 同步 vault 中的 rules/ 与 skills/
 amem sync --dry-run
 ```
 
-> 使用 `--body -` 可从标准输入读取多行正文；所有命令均支持 `--json` 输出。
+> 使用 `--body -` 可从标准输入读取多行正文；所有命令均支持 `--json` 输出与 `--lang zh|en`。
 
 ## 宿主接入
 
-### MCP Server（Claude Code / Codex / Antigravity 等）
+开箱即用的配置模板位于 [examples/](examples/)：
 
-将 `amem-mcp` 注册为 stdio MCP Server，并通过 `--agent` 标明宿主名称：
+- Claude Code：[examples/claude-code.settings.json](examples/claude-code.settings.json)
+- Codex：[examples/codex.hooks.json](examples/codex.hooks.json)、[examples/codex.config.toml](examples/codex.config.toml)
+- Antigravity：[examples/antigravity.hooks.json](examples/antigravity.hooks.json)
+- Pi 扩展：[adapters/pi/index.ts](adapters/pi/index.ts)（先 `npm run build`，再将该文件绝对路径加入 `~/.pi/agent/settings.json` 的 `packages`，自动同步规则/技能、注入开场上下文并注册工具）
+- 通用 Agent 技能模板：[adapters/skill/SKILL.md](adapters/skill/SKILL.md)
 
-```json
-{
-  "command": "amem-mcp",
-  "args": ["--agent", "codex"]
-}
-```
+### MCP Server 工具列表
 
-暴露的 MCP 工具：
+通过 `amem-mcp --agent <name>` 启动 stdio MCP Server（已配置开场 Hook 的宿主 `claude` / `codex` / `agy` / `pi` 会自动隐藏 `amem_brief` 以节省上下文）：
 
 | 工具 | 说明 |
 |---|---|
-| `amem_brief` | 获取当前项目开场上下文（已配开场 Hook 的宿主自动隐藏以节省上下文） |
+| `amem_brief` | 获取当前项目开场上下文 |
 | `amem_search` | 按关键词检索共享记忆，支持按类型/项目过滤与 1 跳图谱扩展 |
 | `amem_get` | 按单个或批量 ID（最多 10 条）获取完整记录及双向关联 |
 | `amem_remember` | 写入 `preference` / `lesson` / `decision` / `fact`，自动检测疑似重复并返回近邻 |
@@ -116,15 +124,7 @@ amem sync --dry-run
 ### SessionStart / PreCompact Hook
 
 - **开场注入**：`amem brief --format <claude|codex|agy|pi> --hook`（自动从 stdin 读取 `cwd` 或 `workspacePaths[0]`）
-- **压缩前提醒**：`amem nudge --agent <name> --hook`（若该 Agent 近 4 小时未写入记忆，则提示在摘要末尾补充待办）
-
-### Pi 扩展
-
-Pi 无原生 MCP，可使用仓库内自带适配器 [adapters/pi/index.ts](adapters/pi/index.ts)：先运行 `npm run build`，再将该文件绝对路径加入 `~/.pi/agent/settings.json` 的 `packages` 字段即可自动注入开场上下文并注册工具。
-
-### 通用 Agent 技能模板
-
-[adapters/skill/SKILL.md](adapters/skill/SKILL.md) 提供了可直接复用的技能说明模板，用于引导各 Agent 何时检索、何时写入与如何组织正文。
+- **压缩前提醒**：`amem nudge --agent <name> --hook`（按当前项目与全局范围检查近 4 小时是否写入过记忆，未写入则在摘要末尾追加待办）
 
 ## Vault 目录与数据模型
 

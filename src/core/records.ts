@@ -66,16 +66,32 @@ function defaultScope(i: RememberInput): Scope {
   return 'global';
 }
 
-/** Locate a record by id. Record file names embed the id's last 8 chars, so no full scan of contents is needed. */
+/** Locate a record by id. Fast path matches the embedded 8-char suffix; falls back to frontmatter scan if hand-renamed. */
 export async function findPath(cfg: Config, id: string, { archive = true } = {}): Promise<string> {
   if (id.startsWith('prj_')) {
     const rel = `projects/${assertSafeSegment(id.slice(4), 'project id')}/project.md`;
     if (await fs.stat(path.join(cfg.vault, rel)).catch(() => null)) return rel;
   }
+  const files = await listFiles(cfg.vault, { archive });
   const tail = `-${id.slice(-8)}-`;
-  for (const rel of await listFiles(cfg.vault, { archive })) {
-    if (!path.basename(rel).includes(tail)) continue;
-    if (parse(await fs.readFile(path.join(cfg.vault, rel), 'utf8')).meta.id === id) return rel;
+  const rest: string[] = [];
+  for (const rel of files) {
+    if (!path.basename(rel).includes(tail)) {
+      rest.push(rel);
+      continue;
+    }
+    try {
+      if (parse(await fs.readFile(path.join(cfg.vault, rel), 'utf8')).meta.id === id) return rel;
+    } catch {
+      // broken frontmatter is reported by lint
+    }
+  }
+  for (const rel of rest) {
+    try {
+      if (parse(await fs.readFile(path.join(cfg.vault, rel), 'utf8')).meta.id === id) return rel;
+    } catch {
+      // skip unreadable files
+    }
   }
   throw new AmemError('not_found', `no record ${id}`);
 }

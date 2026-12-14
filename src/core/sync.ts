@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import type { Config } from './config.js';
+import { expandHome, type Config } from './config.js';
 import { withLock } from './lock.js';
 import { atomicWrite, normalize, parse, serialize } from './vault.js';
 
@@ -25,8 +25,18 @@ interface Pair {
 }
 
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
-/** rules compare as LF text without BOM and leading blank lines, ending in one newline (what serialize stores) */
+/** rules and text skills compare as LF text without BOM and leading blank lines, ending in one newline */
 const canonText = (s: string) => Buffer.from(normalize(s).replace(/^\n+/, '').replace(/\n*$/, '\n'));
+const TEXT_EXTS = new Set(['.md', '.txt', '.json', '.yaml', '.yml', '.toml', '.ts', '.js', '.mjs', '.cjs', '.py', '.ps1', '.sh', '.css', '.html', '.xml', '.editorconfig']);
+const isTextFile = (rel: string) => TEXT_EXTS.has(path.extname(rel).toLowerCase()) || path.basename(rel).toLowerCase() === '.editorconfig';
+
+/** Format LF canonical text using the native target file's existing BOM and CRLF conventions. */
+function formatLikeExisting(lfText: string, existing: Buffer | null): Buffer {
+  const ex = existing?.toString('utf8') ?? '';
+  let s = lfText;
+  if (/\r\n/.test(ex)) s = s.replace(/\n/g, '\r\n');
+  return Buffer.from((ex.startsWith('\uFEFF') ? '\uFEFF' : '') + s);
+}
 
 async function readOpt(p: string): Promise<Buffer | null> {
   try {
@@ -70,16 +80,10 @@ async function rulePairs(cfg: Config, errors: string[]): Promise<Pair[]> {
     if (!target) continue;
     out.push({
       key: `rules/${name}`,
-      target: path.resolve(target),
+      target: path.resolve(expandHome(target)),
       vault: canonText(body),
       canon: (t) => canonText(t.toString('utf8')),
-      toTarget: (existing) => {
-        // keep the native file's BOM and line endings
-        const ex = existing?.toString('utf8') ?? '';
-        let s = canonText(body).toString('utf8');
-        if (/\r\n/.test(ex)) s = s.replace(/\n/g, '\r\n');
-        return Buffer.from((ex.startsWith('\uFEFF') ? '\uFEFF' : '') + s);
-      },
+      toTarget: (existing) => formatLikeExisting(canonText(body).toString('utf8'), existing),
       adopt: (t) => atomicWrite(file, serialize(meta, canonText(t.toString('utf8')).toString('utf8'), doc)),
     });
   }
@@ -90,24 +94,34 @@ async function skillPairs(cfg: Config): Promise<Pair[]> {
   const raw = await readOpt(path.join(cfg.vault, '.amv.json'));
   if (!raw) return [];
   const amv = JSON.parse(raw.toString('utf8')) as { skills_dir?: Record<string, string> };
-  const root = amv.skills_dir?.[cfg.host];
-  if (!root) return [];
+  const rawRoot = amv.skills_dir?.[cfg.host];
+  if (!rawRoot) return [];
+  const root = path.resolve(expandHome(rawRoot));
   const src = path.join(cfg.vault, 'skills');
   const out: Pair[] = [];
   for (const skill of (await fs.readdir(src, { withFileTypes: true }).catch(() => [])).filter((e) => e.isDirectory())) {
     const vFiles = await listRel(path.join(src, skill.name));
     // files an agent added on the native side of a managed skill come back into the vault
     const tFiles = await listRel(path.join(root, skill.name));
-    for (const rel of new Set([...vFiles, ...tFiles])) {
+    // on case-insensitive Windows NTFS, merge differing cases under the vault's canonical casing
+    const merged = new Map<string, string>();
+    for (const rel of vFiles) merged.set(process.platform === 'win32' ? rel.toLowerCase() : rel, rel);
+    for (const rel of tFiles) {
+      const k = process.platform === 'win32' ? rel.toLowerCase() : rel;
+      if (!merged.has(k)) merged.set(k, rel);
+    }
+    for (const rel of merged.values()) {
       const vFile = path.join(src, skill.name, rel);
-      const vault = await readOpt(vFile);
+      const rawVault = await readOpt(vFile);
+      const text = isTextFile(rel);
+      const vault = rawVault && (text ? canonText(rawVault.toString('utf8')) : rawVault);
       out.push({
         key: `skills/${skill.name}/${rel}`,
         target: path.join(root, skill.name, rel),
         vault,
-        canon: (t) => t,
-        toTarget: () => vault!,
-        adopt: (t) => atomicWrite(vFile, t),
+        canon: (t) => (text ? canonText(t.toString('utf8')) : t),
+        toTarget: (existing) => (text ? formatLikeExisting(vault!.toString('utf8'), existing) : vault!),
+        adopt: (t) => atomicWrite(vFile, text ? canonText(t.toString('utf8')) : t),
       });
     }
   }

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Config } from './config.js';
-import { tzSuffix, type Kind } from './model.js';
+import { tzSuffix, type Kind, type MemRecord } from './model.js';
 import { redact } from './redact.js';
 import { findDuplicates, remember } from './records.js';
 import { normalize as normalizeNl, parse, scanAll } from './vault.js';
@@ -132,6 +132,24 @@ export async function codexNoteItems(dir: string, { skip = [] as string[], facts
 
 /** Optional `[pattern, projectId]` rules for matching Codex task-group headers to project ids. */
 export type ProjectMatcher = [RegExp, string];
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Build project matchers from active project cards (project id + aliases) so imports need no hardcoded names. */
+export function projectMatchersFromCards(records: MemRecord[]): ProjectMatcher[] {
+  const out: ProjectMatcher[] = [];
+  for (const r of records) {
+    if (r.meta.kind !== 'project' || r.meta.status !== 'active') continue;
+    const pid = r.meta.projects?.[0] ?? r.meta.id.slice(4);
+    const terms = [pid, ...((r.meta.aliases as string[] | undefined) ?? [])]
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2);
+    if (!terms.length) continue;
+    const parts = [...new Set(terms)].map((t) => (/^[A-Za-z0-9_-]+$/.test(t) ? `(?<![A-Za-z0-9_])${escapeRegExp(t)}(?![A-Za-z0-9_])` : escapeRegExp(t)));
+    out.push([new RegExp(parts.join('|'), 'i'), pid]);
+  }
+  return out;
+}
 
 /** Codex MEMORY.md: `# Task Group:` blocks with tasks, rollout summaries and preference/knowledge/failure sections -> one lesson each. */
 export function codexMemoryItems(text: string, projectMatchers: ProjectMatcher[] = []): Item[] {

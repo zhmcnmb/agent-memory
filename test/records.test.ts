@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -68,6 +68,17 @@ describe('records', () => {
     await expect(remember(cfg, { kind: 'fact', title: 't', body: 'x' })).rejects.toThrow(/verified_at/);
     await expect(remember(cfg, { kind: 'lesson', title: 't', body: 'x', supersedes: ['les_NOPE0000'] })).rejects.toThrow(/no record/);
     await expect(addJournal(cfg, 'P', 't', '1\n2\n3\n4\n5\n6')).rejects.toThrow(/at most 5/);
+  });
+
+  it('finds and updates a record even after hand-renaming its file without the id suffix', async () => {
+    const cfg = setup();
+    const rec = await remember(cfg, { kind: 'lesson', title: '原始笔记', body: '内容 A' });
+    const renamed = 'lessons/custom-name-in-obsidian.md';
+    renameSync(path.join(cfg.vault, rec.path), path.join(cfg.vault, renamed));
+    expect((await get(cfg, rec.meta.id)).path).toBe(renamed);
+    const updated = await update(cfg, rec.meta.id, { body: '内容 B' });
+    expect(updated.path).toBe(renamed);
+    expect(updated.body).toBe('内容 B\n');
   });
 });
 

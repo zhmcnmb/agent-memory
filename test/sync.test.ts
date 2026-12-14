@@ -55,4 +55,19 @@ describe('sync', () => {
     expect(r.errors[0]).toMatch(/^rules\/broken\.md/);
     expect(r.unchanged).toBe(3); // the healthy rule and skills still sync
   });
+
+  it('normalizes BOM/CRLF for text skills without false adopt or conflict', async () => {
+    const { cfg, vault, home } = setup();
+    const nativeSkill = path.join(home, 'skills/demo/SKILL.md');
+    writeFileSync(nativeSkill, '\uFEFF---\r\nname: demo\r\n---\r\nv1\r\n');
+    let r = await syncAll(cfg);
+    expect(r.conflicts).toEqual([]);
+    expect(r.adopted).toEqual([]);
+    expect(r.written).toEqual([path.join(home, 'AGENTS.md')]);
+
+    writeFileSync(`${vault}/skills/demo/SKILL.md`, '---\nname: demo\n---\nv2\n');
+    r = await syncAll(cfg);
+    expect(r.written).toEqual([nativeSkill]);
+    expect(readFileSync(nativeSkill, 'utf8')).toBe('\uFEFF---\r\nname: demo\r\n---\r\nv2\r\n');
+  });
 });

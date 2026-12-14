@@ -4,13 +4,27 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertSafeSegment } from './model.js';
 
+export type Lang = 'zh' | 'en';
+
 export interface Config {
   vault: string;
   cache: string;
   host: string;
   agent: string;
+  lang?: Lang;
   /** the file the values came from, or null */
   file: string | null;
+}
+
+/** Expand leading `~` / `~/` / `~\` to the user's home directory. */
+export function expandHome(p: string, home = os.homedir()): string {
+  if (p === '~') return home;
+  if (p.startsWith('~/') || p.startsWith('~\\')) return path.join(home, p.slice(2));
+  return p;
+}
+
+function parseLang(v?: string): Lang {
+  return v?.toLowerCase().startsWith('en') ? 'en' : 'zh';
 }
 
 type Env = Record<string, string | undefined>;
@@ -36,18 +50,20 @@ export function loadConfig(overrides: Partial<Config> = {}, env: Env = process.e
       throw new Error(`bad config ${c}: ${(e as Error).message}`);
     }
     file = c;
-    for (const k of ['vault', 'cache'] as const) if (fileVals[k]) fileVals[k] = path.resolve(path.dirname(c), fileVals[k]!);
+    for (const k of ['vault', 'cache'] as const) if (fileVals[k]) fileVals[k] = path.resolve(path.dirname(c), expandHome(fileVals[k]!));
     break;
   }
-  const vault = overrides.vault ?? env.AMEM_VAULT ?? fileVals.vault;
-  if (!vault) throw new Error(`no vault configured: set AMEM_VAULT or create one of ${configCandidates(env).join(', ')}`);
+  const rawVault = overrides.vault ?? env.AMEM_VAULT ?? fileVals.vault;
+  if (!rawVault) throw new Error(`no vault configured: set AMEM_VAULT or create one of ${configCandidates(env).join(', ')}`);
   const host = overrides.host ?? env.AMEM_HOST ?? fileVals.host ?? os.hostname().toLowerCase();
+  const rawCache = overrides.cache ?? env.AMEM_CACHE ?? fileVals.cache ?? path.join(os.homedir(), '.cache', 'amem');
   return {
-    vault: path.resolve(vault),
+    vault: path.resolve(expandHome(rawVault)),
     // per machine and never inside the synced vault
-    cache: path.resolve(overrides.cache ?? env.AMEM_CACHE ?? fileVals.cache ?? path.join(os.homedir(), '.cache', 'amem')),
+    cache: path.resolve(expandHome(rawCache)),
     host: assertSafeSegment(host, 'host'),
     agent: overrides.agent ?? env.AMEM_AGENT ?? 'unknown',
+    lang: parseLang(overrides.lang ?? env.AMEM_LANG ?? fileVals.lang),
     file,
   };
 }

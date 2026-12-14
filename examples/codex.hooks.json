@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "amem brief --format codex --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

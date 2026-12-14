@@ -1,6 +1,7 @@
 import { existsSync, promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Config } from './config.js';
+import { withLock } from './lock.js';
 import { isExpired, isoNow, isStale, type MemRecord } from './model.js';
 import { search } from './search.js';
 import { atomicWrite, scanAll } from './vault.js';
@@ -20,9 +21,17 @@ export const prefLine = (r: MemRecord) => `- ${r.meta.title}：${firstPara(r.bod
 
 const specPath = (cfg: Pick<Config, 'vault'>) => path.join(cfg.vault, '.amv.json');
 
-async function readSpec(cfg: Pick<Config, 'vault'>): Promise<Record<string, unknown>> {
+async function readSpec(cfg: Pick<Config, 'vault'>, { strict = false } = {}): Promise<Record<string, unknown>> {
   const f = specPath(cfg);
-  return existsSync(f) ? JSON.parse(await fs.readFile(f, 'utf8')) : {};
+  if (!existsSync(f)) return {};
+  try {
+    const j = JSON.parse(await fs.readFile(f, 'utf8'));
+    if (j && typeof j === 'object' && !Array.isArray(j)) return j as Record<string, unknown>;
+    throw new Error('.amv.json must be a JSON object');
+  } catch (e) {
+    if (strict) throw e;
+    return {}; // corrupt .amv.json must not take down brief; lint/doctor report it
+  }
 }
 
 export interface Due {
@@ -33,7 +42,7 @@ export interface Due {
   globalPrefChars: number;
 }
 
-export async function consolidationDue(cfg: Pick<Config, 'vault'>, all?: MemRecord[]): Promise<Due> {
+export async function consolidationDue(cfg: Pick<Config, 'vault'> & { lang?: Config['lang'] }, all?: MemRecord[]): Promise<Due> {
   all ??= await scanAll(cfg);
   const since = ((await readSpec(cfg)).consolidated_at as string | undefined) ?? null;
   const t0 = since ? Date.parse(since) : 0;
@@ -41,9 +50,10 @@ export async function consolidationDue(cfg: Pick<Config, 'vault'>, all?: MemReco
   const live = all.filter((r) => r.meta.status === 'active' && MERGEABLE.includes(r.meta.kind) && !r.meta.private && !isExpired(r.meta));
   const added = live.filter((r) => (Date.parse(r.meta.created) || 0) > t0).length;
   const globalPrefChars = live.filter((r) => r.meta.kind === 'preference' && r.meta.scope === 'global').reduce((n, r) => n + prefLine(r).length + 1, 0);
+  const en = cfg.lang === 'en';
   const reasons = [];
-  if (added >= NEW_TRIGGER) reasons.push(`新增 ${added} 条`);
-  if (globalPrefChars > PREF_CHARS_TRIGGER) reasons.push(`全局偏好 ${globalPrefChars} 字符`);
+  if (added >= NEW_TRIGGER) reasons.push(en ? `${added} new records` : `新增 ${added} 条`);
+  if (globalPrefChars > PREF_CHARS_TRIGGER) reasons.push(en ? `global preferences ${globalPrefChars} chars` : `全局偏好 ${globalPrefChars} 字符`);
   return { due: reasons.length > 0, reasons, since, added, globalPrefChars };
 }
 
@@ -61,7 +71,7 @@ export interface PlanItem {
 /** Records added since the last consolidation, each with its likely duplicates, for an agent to merge with amem_supersede. */
 type Ref = { id: string; title: string };
 export async function consolidationPlan(
-  cfg: Pick<Config, 'vault'>,
+  cfg: Pick<Config, 'vault'> & { lang?: Config['lang'] },
 ): Promise<Due & { items: PlanItem[]; longPreferences: (Ref & { chars: number })[]; expired: (Ref & { valid_until: string })[]; staleFacts: (Ref & { verified_at: string })[] }> {
   const all = await scanAll(cfg);
   const due = await consolidationDue(cfg, all);
@@ -89,8 +99,10 @@ export async function consolidationPlan(
   return { ...due, items, longPreferences, expired, staleFacts };
 }
 
-export async function markConsolidated(cfg: Pick<Config, 'vault'>): Promise<string> {
-  const at = isoNow();
-  await atomicWrite(specPath(cfg), JSON.stringify({ ...(await readSpec(cfg)), consolidated_at: at }, null, 2) + '\n');
-  return at;
+export async function markConsolidated(cfg: Pick<Config, 'vault' | 'cache'>): Promise<string> {
+  return withLock(cfg.cache, async () => {
+    const at = isoNow();
+    await atomicWrite(specPath(cfg), JSON.stringify({ ...(await readSpec(cfg, { strict: true })), consolidated_at: at }, null, 2) + '\n');
+    return at;
+  });
 }
