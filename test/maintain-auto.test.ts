@@ -3,10 +3,17 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { autoConsolidate, extractJsonObject, readAutoConsolidateState, readAutoConsolidateWarning } from '../src/core/auto_consolidate.js';
+import {
+  autoConsolidate,
+  buildProviderCommand,
+  extractJsonObject,
+  invokeConsolidationModel,
+  readAutoConsolidateState,
+  readAutoConsolidateWarning,
+} from '../src/core/auto_consolidate.js';
 import { brief } from '../src/core/brief.js';
 import { loadConfig, type Config } from '../src/core/config.js';
-import { consolidationDue, consolidationPlan, markConsolidated } from '../src/core/consolidate.js';
+import { consolidationDue, consolidationPlan, markConsolidated, OVERVIEW_KNOWLEDGE_TRIGGER } from '../src/core/consolidate.js';
 import { addJournal } from '../src/core/journal.js';
 import { lint } from '../src/core/lint.js';
 import { maintain } from '../src/core/maintain.js';
@@ -161,13 +168,60 @@ describe('maintain & periodic triggers', () => {
     expect((await lint(cfg)).filter((i) => i.level === 'error')).toEqual([]);
   });
 
-  it('triggers consolidationDue on elapsed intervalDays, expired records, and journal pileup', async () => {
-    const cfg = setup({ consolidate: { intervalDays: 7 } });
+  it('triggers consolidationDue only on actionable conditions and never spins on stale facts, grace-period expiry, or recent journals', async () => {
+    const cfg = setup({ consolidate: { intervalDays: 7, keepJournals: 2, journalArchiveDays: 30, expiredArchiveDays: 14 } });
     await remember(cfg, { kind: 'project', title: 'P', body: '' });
+    // non-actionable items that maintain()/autoConsolidate cannot clear:
+    // 1) stale >90d fact, 2) pinned expired record, 3) grace-period expired record, 4) recent (<30d) journals, 5) fixed long prefs > 2700 chars
+    await remember(cfg, { kind: 'fact', title: '陈旧事实', body: '超过90天未复核。', projects: ['P'], verified_at: '2026-01-01', created: '2026-01-01T10:00:00+08:00' });
+    await remember(cfg, { kind: 'fact', title: '置顶过期', body: '不归档', verified_at: '2025-10-01', valid_until: '2025-10-15', pinned: true, created: '2025-10-01T10:00:00+08:00' });
+    await remember(cfg, { kind: 'fact', title: '宽限期内过期', body: '刚过期', verified_at: '2026-12-01', valid_until: '2026-12-13', created: '2026-12-01T10:00:00+08:00' });
+    for (let i = 0; i < 16; i++) {
+      await remember(cfg, { kind: 'journal', title: `近期进展 ${i}`, body: `- 做了：${i}`, projects: ['P'], created: '2026-12-14T10:00:00+08:00' });
+    }
+    for (let i = 0; i < 15; i++) {
+      await remember(cfg, {
+        kind: 'preference',
+        title: `固定偏好 ${i}`,
+        body: `这是第 ${i} 条固定全局偏好，总字符数超过两千七百但不可被自动压缩。`.repeat(5),
+        byHuman: true,
+        force: true,
+        created: '2026-12-01T10:00:00+08:00',
+      });
+    }
     await markConsolidated(cfg);
+
+    const nowMs = Date.parse('2026-12-15T12:00:00+08:00');
+    const steady = await consolidationDue(cfg, undefined, nowMs);
+    expect(steady.due).toBe(false);
+
+    // adding one archivable expired record (past 14d grace) makes due=true; maintain clears it without invoking any model
+    const pastGrace = await remember(cfg, {
+      kind: 'fact',
+      title: '过宽限期项',
+      body: '可冷归档',
+      verified_at: '2025-10-01',
+      valid_until: '2025-10-15',
+      created: '2025-10-01T10:00:00+08:00',
+      force: true,
+    });
+    expect((await consolidationDue(cfg, undefined, nowMs)).due).toBe(true);
+    let modelCalled = false;
+    const maintRes = await autoConsolidate(cfg, {
+      gitSnapshot: false,
+      invoke: async () => {
+        modelCalled = true;
+        return '{"actions":[]}';
+      },
+    });
+    expect(modelCalled).toBe(false);
+    expect(maintRes.status).toBe('maintained_only');
+    expect(maintRes.maintain.archivedExpired.map((x) => x.id)).toEqual([pastGrace.meta.id]);
+    expect((await consolidationDue(cfg, undefined, nowMs)).due).toBe(false);
+
+    // elapsed intervalDays with a new record still triggers due=true
     await new Promise((r) => setTimeout(r, 1100));
     await remember(cfg, { kind: 'lesson', title: '新记录', body: '内容', projects: ['P'] });
-
     const before = await consolidationDue(cfg, undefined, Date.now() + 2 * 86_400_000);
     expect(before.due).toBe(false);
     const after8d = await consolidationDue(cfg, undefined, Date.now() + 8 * 86_400_000);
@@ -177,14 +231,30 @@ describe('maintain & periodic triggers', () => {
 });
 
 describe('autoConsolidate with custom model', () => {
-  it('applies whitelisted model actions safely, protects fixed records, updates project overview, and hides foreground nag in brief', async () => {
+  it('passes full untruncated bodies, preserves preference tail paragraphs, blocks archive/out-of-plan/pinned-card edits, and updates eligible overviews', async () => {
     const cfg = setup({ consolidate: { provider: 'pi', model: 'custom/fast-model', gitSnapshot: true } });
     initGitVault(cfg.vault);
     const cwd = path.join(cfg.vault, '..', 'work', 'P');
     await remember(cfg, { kind: 'project', title: 'P', body: '', extra: { paths: { 'host-a': cwd } } });
+    await remember(cfg, { kind: 'project', title: 'PinnedProj', body: '人工精修置顶概览，不可覆盖。', pinned: true });
 
-    const d1 = await remember(cfg, { kind: 'lesson', title: '构建需要 Release 模式', body: '调试必须用 Release。', projects: ['P'], force: true });
-    const d2 = await remember(cfg, { kind: 'lesson', title: 'Release 构建注意事项', body: '不要用 Debug 产物上线。', projects: ['P'], force: true });
+    // seed an older record before consolidated_at with disjoint vocabulary so it is outside plan.items and neighbors
+    const unrelatedOld = await remember(cfg, { kind: 'decision', title: '蓝牙串口心跳包策略', body: '每隔十秒发送一次心跳帧以维持链路活跃。', force: true });
+    // seed enough project records for both P and PinnedProj to cross OVERVIEW_KNOWLEDGE_TRIGGER
+    for (let i = 0; i < OVERVIEW_KNOWLEDGE_TRIGGER; i++) {
+      await remember(cfg, { kind: 'lesson', title: `项目 P 知识 ${i}`, body: `细节 ${i}`, projects: ['P'], force: true });
+      await remember(cfg, { kind: 'lesson', title: `置顶项目知识 ${i}`, body: `细节 ${i}`, projects: ['PinnedProj'], force: true });
+    }
+    // private and expired records in P must not leak into overview sample_titles
+    await remember(cfg, { kind: 'fact', title: 'SECRET_PRIVATE_TITLE_DO_NOT_LEAK', body: '私密记录', projects: ['P'], verified_at: '2026-12-10', private: true, force: true });
+    await remember(cfg, { kind: 'fact', title: 'EXPIRED_TITLE_DO_NOT_LEAK', body: '已过期', projects: ['P'], verified_at: '2025-01-01', valid_until: '2025-02-01', force: true });
+    await markConsolidated(cfg);
+    await new Promise((r) => setTimeout(r, 1100));
+
+    const longBody1 = `${'构建前必须检查编译模式与原生动态库架构匹配。'.repeat(20)}\n\n**Why:** 避免 Debug 产物遗漏优化。\n**证据:** TAIL_MARKER_D1_0.0345`;
+    const longBody2 = `${'上线验收严禁使用 Debug 构建产物，需使用 Release。'.repeat(20)}\n\n**证据:** TAIL_MARKER_D2_RELEASE`;
+    const d1 = await remember(cfg, { kind: 'lesson', title: '构建需要 Release 模式', body: longBody1, projects: ['P'], force: true });
+    const d2 = await remember(cfg, { kind: 'lesson', title: 'Release 构建注意事项', body: longBody2, projects: ['P'], force: true });
     const fixedPref = await remember(cfg, {
       kind: 'preference',
       title: '人工锁定偏好',
@@ -194,35 +264,69 @@ describe('autoConsolidate with custom model', () => {
     const flexPref = await remember(cfg, {
       kind: 'preference',
       title: '可压缩偏好',
-      body: '第一段很长用于测试自动压短功能是否能够通过 supersede 生成更简洁的一句话偏好同时保留原始版本以便追溯，这里多加一些文字让第一段长度超过一百五十个字符触发长偏好检查条件。'.repeat(2),
+      body:
+        '第一段很长用于测试自动压短功能是否能够通过 supersede 生成更简洁的一句话偏好同时保留原始版本以便追溯，这里多加一些文字让第一段长度超过一百五十个字符触发长偏好检查条件。'.repeat(2) +
+        '\n\n**Why:** 保留第二段详细原因与边界说明，避免压缩首段时静默丢内容。\n\n**证据:** PREF_TAIL_EVIDENCE_KEEP',
     });
 
     const plan = await consolidationPlan(cfg);
     expect(plan.longPreferences.some((p) => p.id === fixedPref.meta.id && p.fixed)).toBe(true);
+    expect(plan.staleOverviews.map((o) => o.project)).toEqual(['P']);
 
+    let capturedUserPrompt = '';
     const res = await autoConsolidate(cfg, {
       force: true,
-      invoke: async () =>
-        '```json\n' +
-        JSON.stringify({
-          summary: 'merged duplicate release lessons and shortened one preference',
-          actions: [
-            { op: 'merge', old_ids: [d1.meta.id, d2.meta.id], kind: 'lesson', title: '统一 Release 构建约束', body: '上线与验收均使用 Release 构建。', topic_key: 'build/release' },
-            { op: 'shorten_preference', id: fixedPref.meta.id, body: '试图改写锁定偏好' },
-            { op: 'shorten_preference', id: flexPref.meta.id, body: '保持偏好首段简短明确。' },
-            { op: 'update_overview', project: 'P', overview: '- 主入口为 Release 构建。\n- 禁止 Debug 产物上线。' },
-          ],
-        }) +
-        '\n```',
+      invoke: async ({ user }) => {
+        capturedUserPrompt = user;
+        return (
+          '```json\n' +
+          JSON.stringify({
+            summary: 'merged duplicate release lessons, shortened preference first paragraph, and refreshed P overview',
+            actions: [
+              { op: 'merge', old_ids: [d1.meta.id, d2.meta.id], kind: 'lesson', title: '统一 Release 构建约束', body: '上线与验收均使用 Release 构建。\n\n**证据:** TAIL_MARKER_D1_0.0345 / TAIL_MARKER_D2_RELEASE', topic_key: 'build/release' },
+              { op: 'merge', old_ids: [d1.meta.id, unrelatedOld.meta.id], kind: 'lesson', title: '越界合并', body: '不应允许合并未纳入计划的旧记录。' },
+              { op: 'link', id: d1.meta.id, related: [unrelatedOld.meta.id] },
+              { op: 'archive', id: unrelatedOld.meta.id, reason: 'model trying to archive arbitrary record' },
+              { op: 'shorten_preference', id: fixedPref.meta.id, first_paragraph: '试图改写锁定偏好' },
+              { op: 'shorten_preference', id: flexPref.meta.id, first_paragraph: '保持偏好首段简短明确。' },
+              { op: 'update_overview', project: 'PinnedProj', overview: '试图覆盖置顶项目卡片' },
+              { op: 'update_overview', project: 'P', overview: '- 主入口为 Release 构建。\n- 禁止 Debug 产物上线。' },
+            ],
+          }) +
+          '\n```'
+        );
+      },
     });
+
+    // full bodies (>360 / >500 chars) were passed verbatim without truncation; private/expired titles were excluded
+    expect(capturedUserPrompt).toContain('TAIL_MARKER_D1_0.0345');
+    expect(capturedUserPrompt).toContain('TAIL_MARKER_D2_RELEASE');
+    expect(capturedUserPrompt).toContain('PREF_TAIL_EVIDENCE_KEEP');
+    expect(capturedUserPrompt).not.toContain(unrelatedOld.meta.id);
+    expect(capturedUserPrompt).not.toContain('SECRET_PRIVATE_TITLE_DO_NOT_LEAK');
+    expect(capturedUserPrompt).not.toContain('EXPIRED_TITLE_DO_NOT_LEAK');
 
     expect(res.status).toBe('ok');
     expect(res.applied.map((a) => a.op)).toEqual(['merge', 'shorten_preference', 'update_overview']);
+    expect(res.skipped.some((s) => s.op === 'archive' && s.target === unrelatedOld.meta.id && /unsupported/.test(s.reason))).toBe(true);
+    expect(res.skipped.some((s) => s.op === 'merge' && s.target.includes(unrelatedOld.meta.id) && /not in eligible/.test(s.reason))).toBe(true);
+    expect(res.skipped.some((s) => s.op === 'link' && s.target === d1.meta.id && /not in plan/.test(s.reason))).toBe(true);
     expect(res.skipped.some((s) => s.target === fixedPref.meta.id && /fixed/.test(s.reason))).toBe(true);
+    expect(res.skipped.some((s) => s.op === 'update_overview' && s.target === 'PinnedProj')).toBe(true);
+
     expect((await get(cfg, d1.meta.id)).meta.status).toBe('superseded');
     expect((await get(cfg, d2.meta.id)).meta.status).toBe('superseded');
+    expect((await get(cfg, unrelatedOld.meta.id)).meta.status).toBe('active');
     expect((await get(cfg, fixedPref.meta.id)).meta.status).toBe('active');
+    expect((await get(cfg, 'prj_PinnedProj')).body.trim()).toBe('人工精修置顶概览，不可覆盖。');
     expect((await get(cfg, 'prj_P')).body).toContain('主入口为 Release 构建');
+
+    // shortened preference replaced ONLY paragraph 1 and kept paragraphs 2-3 verbatim
+    const shortenedId = res.applied.find((a) => a.op === 'shorten_preference')?.resultId!;
+    const shortened = await get(cfg, shortenedId);
+    expect(shortened.body.startsWith('保持偏好首段简短明确。')).toBe(true);
+    expect(shortened.body).toContain('**Why:** 保留第二段详细原因与边界说明');
+    expect(shortened.body).toContain('PREF_TAIL_EVIDENCE_KEEP');
     expect(readAutoConsolidateState(cfg.cache)?.status).toBe('ok');
 
     // foreground brief suppresses consolidation nag when auto-bg provider is enabled, and honors afterCompact hint
@@ -231,9 +335,74 @@ describe('autoConsolidate with custom model', () => {
     expect(b.text).toContain('刚完成上下文压缩');
   });
 
-  it('records failure state fail-open and surfaces warning in brief; config loads consolidate env overrides', async () => {
+  it('disables MCP/extensions on headless CLI runners and handles child stdin EPIPE cleanly', async () => {
+    const piLinux = buildProviderCommand({ provider: 'pi', model: 'magpie/auto/deepseek-flash' }, { platform: 'linux' });
+    expect(piLinux.bin).toBe('pi');
+    expect(piLinux.args).toEqual(
+      expect.arrayContaining([
+        '--no-session',
+        '--no-tools',
+        '--no-mcp',
+        '--no-extensions',
+        '--no-skills',
+        '--no-prompt-templates',
+        '--no-themes',
+        '--no-context-files',
+        '--no-approve',
+        '-p',
+        '--model',
+        'magpie/auto/deepseek-flash',
+      ]),
+    );
+    const piWin = buildProviderCommand({ provider: 'pi', model: 'magpie/auto/deepseek-flash' }, { platform: 'win32' });
+    expect(piWin.bin).toBe('cmd.exe');
+    expect(piWin.args.slice(0, 3)).toEqual(['/d', '/c', 'pi']);
+    expect(piWin.args).toContain('--no-mcp');
+    expect(piWin.args).toContain('--no-extensions');
+
+    const claudeLinux = buildProviderCommand(
+      { provider: 'claude', model: 'haiku' },
+      { platform: 'linux', emptyMcpPath: '/tmp/empty-mcp.json' },
+    );
+    expect(claudeLinux.bin).toBe('claude');
+    expect(claudeLinux.args).toEqual(
+      expect.arrayContaining([
+        '-p',
+        '--tools',
+        '',
+        '--strict-mcp-config',
+        '--mcp-config',
+        '/tmp/empty-mcp.json',
+        '--disallowedTools',
+        'mcp__*',
+        '--no-session-persistence',
+        '--disable-slash-commands',
+        '--model',
+        'haiku',
+      ]),
+    );
+
+    // buildProviderCommand is pure for claude (requires explicit emptyMcpPath rather than writing /tmp)
+    expect(() => buildProviderCommand({ provider: 'claude', model: 'haiku' }, { platform: 'linux' })).toThrow(/emptyMcpPath/);
+
+    // child exiting immediately before reading a large stdin payload triggers EPIPE: must reject cleanly with exit code + stderr
+    await expect(
+      invokeConsolidationModel(
+        {
+          provider: 'command',
+          command: [process.execPath, '-e', 'process.stderr.write("early-exit-reason\\n"); process.exit(2);'],
+          timeoutSec: 15,
+        },
+        'sys',
+        'x'.repeat(256 * 1024),
+      ),
+    ).rejects.toThrow(/exited 2: early-exit-reason/);
+  });
+
+  it('records failure state fail-open and surfaces warning in brief; config loads consolidate env overrides and rejects unsafe agy provider', async () => {
     const cfg = setup({ consolidate: { provider: 'openai', model: 'gpt-4o-mini', gitSnapshot: false } });
-    await remember(cfg, { kind: 'lesson', title: '触发项', body: '内容' });
+    await remember(cfg, { kind: 'lesson', title: '触发项 A', body: '内容 A', force: true });
+    await remember(cfg, { kind: 'lesson', title: '触发项 B', body: '内容 B', force: true });
     await expect(
       autoConsolidate(cfg, {
         force: true,
@@ -254,5 +423,123 @@ describe('autoConsolidate with custom model', () => {
       AMEM_CONSOLIDATE_AUTO: 'false',
     });
     expect(envCfg.consolidate).toEqual({ provider: 'pi', model: 'custom/fast-model', auto: false });
+    expect(() =>
+      loadConfig({}, {
+        AMEM_CONFIG: tmpCfg,
+        AMEM_CONSOLIDATE_PROVIDER: 'agy',
+      }),
+    ).toThrow(/bad consolidate\.provider/);
+  });
+
+  it('guards dryRun parity, valid_until preservation, lonely-item skip, early provider validation, prefNeedsPass cycle, and >8000-char body exclusion', async () => {
+    // 1) dryRun matches real run: expired-only due + 2 normal new items does NOT invoke model; invalid --provider fails before maintain()
+    const cfgDry = setup({ consolidate: { expiredArchiveDays: 14, gitSnapshot: false } });
+    const exp = await remember(cfgDry, {
+      kind: 'fact',
+      title: '过宽限期临时项',
+      body: '应当仅靠 maintain 归档',
+      verified_at: '2025-10-01',
+      valid_until: '2025-10-15',
+      created: '2025-10-01T10:00:00+08:00',
+    });
+    await markConsolidated(cfgDry);
+    await new Promise((r) => setTimeout(r, 1100));
+    await remember(cfgDry, { kind: 'lesson', title: '普通新记录 1', body: '内容 1', force: true });
+    await remember(cfgDry, { kind: 'lesson', title: '普通新记录 2', body: '内容 2', force: true });
+
+    await expect(
+      autoConsolidate(cfgDry, { provider: 'agy' as unknown as 'pi', gitSnapshot: false }),
+    ).rejects.toThrow(/unsupported consolidate\.provider/);
+    // vault and state untouched when provider validation fails early
+    expect(existsSync(resolveInVault(cfgDry.vault, exp.path))).toBe(true);
+    expect(readAutoConsolidateState(cfgDry.cache)).toBeNull();
+
+    let dryModelCalled = false;
+    const dryRes = await autoConsolidate(cfgDry, {
+      dryRun: true,
+      gitSnapshot: false,
+      invoke: async () => {
+        dryModelCalled = true;
+        return '{"actions":[]}';
+      },
+    });
+    expect(dryModelCalled).toBe(false);
+    expect(dryRes.status).toBe('dry_run');
+    expect(dryRes.maintain.archivedExpired.map((x) => x.id)).toEqual([exp.meta.id]);
+
+    // 2) lonely single record with no neighbors skips invoking model
+    const cfgOne = setup({ consolidate: { provider: 'pi', gitSnapshot: false } });
+    await remember(cfgOne, { kind: 'lesson', title: '孤立单条记录', body: '无近邻' });
+    let lonelyCalled = false;
+    const lonelyRes = await autoConsolidate(cfgOne, {
+      force: true,
+      invoke: async () => {
+        lonelyCalled = true;
+        return '{"actions":[]}';
+      },
+    });
+    expect(lonelyCalled).toBe(false);
+    expect(lonelyRes.status).toBe('maintained_only');
+
+    // 3) valid_until preserved on shorten_preference and temp+temp merge; mixed temp+permanent merge rejected; >8000-char body skipped whole
+    const cfgVal = setup({ consolidate: { provider: 'pi', gitSnapshot: false } });
+    const tempPref = await remember(cfgVal, {
+      kind: 'preference',
+      title: '临时暂停策略',
+      body: `${'近期暂停向某下游派发自动任务并在下个月中旬前保持冻结状态以便人工核对历史流水并确认回放稳定性不会受并发写入干扰。'.repeat(3)}\n\n**Why:** 临时冻结窗口。`,
+      valid_until: '2027-01-15',
+      force: true,
+    });
+    const t1 = await remember(cfgVal, { kind: 'fact', title: '临时开关甲', body: '临时开关一关闭。', verified_at: '2026-12-10', valid_until: '2027-02-01', force: true });
+    const t2 = await remember(cfgVal, { kind: 'fact', title: '临时开关乙', body: '临时开关二关闭。', verified_at: '2026-12-11', valid_until: '2027-01-20', force: true });
+    const perm = await remember(cfgVal, { kind: 'fact', title: '永久开关规范', body: '永久开关规则。', verified_at: '2026-12-11', force: true });
+    const huge = await remember(cfgVal, { kind: 'lesson', title: '超大记录', body: `HUGE_HEAD\n${'长正文段落。'.repeat(1500)}\nHUGE_TAIL_MARKER`, force: true });
+
+    let valPrompt = '';
+    const valRes = await autoConsolidate(cfgVal, {
+      force: true,
+      invoke: async ({ user }) => {
+        valPrompt = user;
+        return JSON.stringify({
+          summary: 'test valid_until and huge body guard',
+          actions: [
+            { op: 'shorten_preference', id: tempPref.meta.id, first_paragraph: '下月中旬前暂停下游派发。' },
+            { op: 'merge', old_ids: [t1.meta.id, t2.meta.id], kind: 'fact', title: '合并临时开关', body: '合并后临时开关。' },
+            { op: 'merge', old_ids: [t1.meta.id, perm.meta.id], kind: 'fact', title: '混合临时与永久', body: '应被拒绝。' },
+            { op: 'merge', old_ids: [huge.meta.id, perm.meta.id], kind: 'lesson', title: '合并超大记录', body: '应被拒绝。' },
+          ],
+        });
+      },
+    });
+    expect(valPrompt).not.toContain('HUGE_TAIL_MARKER');
+    expect(valPrompt).not.toContain(huge.meta.id);
+    const shortTempId = valRes.applied.find((a) => a.op === 'shorten_preference')?.resultId!;
+    expect((await get(cfgVal, shortTempId)).meta.valid_until).toBe('2027-01-15');
+    const mergedTempId = valRes.applied.find((a) => a.op === 'merge' && a.target.includes(t2.meta.id))?.resultId!;
+    expect((await get(cfgVal, mergedTempId)).meta.valid_until).toBe('2027-01-20');
+    expect(valRes.skipped.some((s) => s.op === 'merge' && s.target.includes(perm.meta.id) && s.target.includes(t1.meta.id) && /valid_until/.test(s.reason))).toBe(true);
+    expect(valRes.skipped.some((s) => s.op === 'merge' && s.target.includes(huge.meta.id) && /not in eligible/.test(s.reason))).toBe(true);
+
+    // 4) prefNeedsPass triggers on non-fixed long global prefs > 2700 chars, clears after markConsolidated, and re-triggers when a new one is added
+    const cfgPref = setup({ consolidate: { intervalDays: 7 } });
+    for (let i = 0; i < 15; i++) {
+      await remember(cfgPref, {
+        kind: 'preference',
+        title: `可压偏好 ${i}`,
+        body: `这是第 ${i} 条可压全局偏好正文，超过一百五十字符用于测试全局偏好超两千七百字后的触发与消解闭环，避免每六小时反复空转。`.repeat(3),
+        force: true,
+      });
+    }
+    expect((await consolidationDue(cfgPref)).due).toBe(true);
+    await markConsolidated(cfgPref);
+    expect((await consolidationDue(cfgPref)).due).toBe(false);
+    await new Promise((r) => setTimeout(r, 1100));
+    await remember(cfgPref, {
+      kind: 'preference',
+      title: '新增可压偏好',
+      body: '新增长偏好首段同样超过一百五十字符，用于确认新增可压短偏好后会再次触发全局偏好整理检查而不是被永久静音。'.repeat(3),
+      force: true,
+    });
+    expect((await consolidationDue(cfgPref)).due).toBe(true);
   });
 });

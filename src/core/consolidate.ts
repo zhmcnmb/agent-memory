@@ -1,6 +1,7 @@
 import { existsSync, promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Config } from './config.js';
+import { byNewest } from './journal.js';
 import { buildGraph } from './links.js';
 import { withLock } from './lock.js';
 import { isExpired, isoNow, isStale, today, type Kind, type MemRecord } from './model.js';
@@ -13,7 +14,9 @@ export const NEW_TRIGGER = 20;
 /** Global preferences are injected everywhere; keep them well under the smallest brief budget (codex 4500). */
 export const PREF_CHARS_TRIGGER = 2700;
 export const JOURNAL_PILEUP_TRIGGER = 10;
-export const JOURNAL_DUE_TRIGGER = 15;
+export const DEFAULT_KEEP_JOURNALS = 10;
+export const DEFAULT_JOURNAL_ARCHIVE_DAYS = 30;
+export const DEFAULT_EXPIRED_ARCHIVE_DAYS = 14;
 export const DEFAULT_INTERVAL_DAYS = 7;
 export const SKILL_PROMOTE_USES = 5;
 export const OVERVIEW_KNOWLEDGE_TRIGGER = 20;
@@ -75,6 +78,54 @@ export interface Due {
   globalPrefChars: number;
 }
 
+export function daysBetween(olderYmd: string, newerYmd: string): number {
+  const a = Date.parse(`${olderYmd.slice(0, 10)}T00:00:00Z`);
+  const b = Date.parse(`${newerYmd.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(a) || Number.isNaN(b)) return 0;
+  return Math.floor((b - a) / 86_400_000);
+}
+
+/** Active non-fixed/non-private/non-project records past `valid_until + expiredArchiveDays`, eligible for deterministic cold-archiving. */
+export function archivableExpired(all: MemRecord[], d0: string, expiredArchiveDays = DEFAULT_EXPIRED_ARCHIVE_DAYS): MemRecord[] {
+  return all.filter(
+    (r) =>
+      r.meta.status === 'active' &&
+      r.meta.kind !== 'project' &&
+      !r.meta.private &&
+      !isFixed(r) &&
+      !!r.meta.valid_until &&
+      daysBetween(r.meta.valid_until, d0) > expiredArchiveDays,
+  );
+}
+
+/** Excess active non-fixed/non-private project journals beyond the newest `keepJournals` and older than `journalArchiveDays`. */
+export function archivableJournals(
+  all: MemRecord[],
+  nowMs = Date.now(),
+  keepJournals = DEFAULT_KEEP_JOURNALS,
+  journalArchiveDays = DEFAULT_JOURNAL_ARCHIVE_DAYS,
+): MemRecord[] {
+  const byProj = new Map<string, MemRecord[]>();
+  for (const r of all) {
+    if (r.meta.kind !== 'journal' || r.meta.status !== 'active' || r.meta.private || isFixed(r)) continue;
+    const p = r.meta.projects?.[0] ?? '';
+    if (!p) continue;
+    const list = byProj.get(p) ?? [];
+    list.push(r);
+    byProj.set(p, list);
+  }
+  const cut = nowMs - journalArchiveDays * 86_400_000;
+  const out: MemRecord[] = [];
+  for (const list of byProj.values()) {
+    list.sort(byNewest);
+    for (const r of list.slice(keepJournals)) {
+      const createdMs = Date.parse(r.meta.created);
+      if (!Number.isNaN(createdMs) && createdMs < cut) out.push(r);
+    }
+  }
+  return out;
+}
+
 export async function consolidationDue(
   cfg: Pick<Config, 'vault' | 'timezone'> & { cache?: string; lang?: Config['lang']; consolidate?: Config['consolidate'] },
   all?: MemRecord[],
@@ -89,34 +140,32 @@ export async function consolidationDue(
   const live = liveAll.filter((r) => !isExpired(r.meta, d0));
   const added = live.filter((r) => (Date.parse(r.meta.created) || 0) > t0).length;
   const addedJournals = all.filter((r) => r.meta.status === 'active' && r.meta.kind === 'journal' && !r.meta.private && (Date.parse(r.meta.created) || 0) > t0).length;
-  const globalPrefChars = live.filter((r) => r.meta.kind === 'preference' && r.meta.scope === 'global').reduce((n, r) => n + prefLine(r).length + 1, 0);
-  const expiredCount = liveAll.filter((r) => isExpired(r.meta, d0)).length;
-  const staleFactCount = live.filter((r) => isStale(r.meta, d0)).length;
+  const globalPrefs = live.filter((r) => r.meta.kind === 'preference' && r.meta.scope === 'global');
+  const globalPrefChars = globalPrefs.reduce((n, r) => n + prefLine(r).length + 1, 0);
+  const shortenableGlobalPrefs = globalPrefs.filter((r) => !isFixed(r) && firstPara(r.body, 1000).length > 150);
   const intervalDays = cfg.consolidate?.intervalDays ?? DEFAULT_INTERVAL_DAYS;
-  const keepJournals = cfg.consolidate?.keepJournals ?? JOURNAL_PILEUP_TRIGGER;
-  const cut30d = nowMs - (cfg.consolidate?.journalArchiveDays ?? 30) * 86_400_000;
-  const jByProj = new Map<string, { active: number; old: number }>();
-  for (const r of all) {
-    if (r.meta.kind !== 'journal' || r.meta.status !== 'active' || r.meta.private) continue;
-    const p = r.meta.projects?.[0] ?? '';
-    if (!p) continue;
-    const cur = jByProj.get(p) ?? { active: 0, old: 0 };
-    cur.active++;
-    if ((Date.parse(r.meta.created) || 0) < cut30d) cur.old++;
-    jByProj.set(p, cur);
-  }
-  const pileupCount = [...jByProj.values()].filter((c) => c.active >= JOURNAL_DUE_TRIGGER || (c.active > keepJournals && c.old > 0)).length;
+  const intervalElapsed = !since || (intervalDays > 0 && nowMs - t0 >= intervalDays * 86_400_000);
+  // Only trigger on global preference length when at least one non-fixed long preference exists and either it is new since `since` or the periodic interval elapsed.
+  const prefNeedsPass =
+    globalPrefChars > PREF_CHARS_TRIGGER &&
+    shortenableGlobalPrefs.length > 0 &&
+    (intervalElapsed || shortenableGlobalPrefs.some((r) => (Date.parse(r.meta.created) || 0) > t0));
+  const expiredArchiveDays = cfg.consolidate?.expiredArchiveDays ?? DEFAULT_EXPIRED_ARCHIVE_DAYS;
+  const keepJournals = cfg.consolidate?.keepJournals ?? DEFAULT_KEEP_JOURNALS;
+  const journalArchiveDays = cfg.consolidate?.journalArchiveDays ?? DEFAULT_JOURNAL_ARCHIVE_DAYS;
+  // Keep due triggers strictly aligned with what `maintain()` can clear so unattended runs never spin every 6 hours.
+  const expiredArchivableCount = archivableExpired(all, d0, expiredArchiveDays).length;
+  const journalArchivableProjects = new Set(archivableJournals(all, nowMs, keepJournals, journalArchiveDays).map((r) => r.meta.projects?.[0] ?? '')).size;
   const en = cfg.lang === 'en';
   const reasons: string[] = [];
   if (added >= NEW_TRIGGER) reasons.push(en ? `${added} new records` : `新增 ${added} 条`);
-  if (globalPrefChars > PREF_CHARS_TRIGGER) reasons.push(en ? `global preferences ${globalPrefChars} chars` : `全局偏好 ${globalPrefChars} 字符`);
+  if (prefNeedsPass) reasons.push(en ? `global preferences ${globalPrefChars} chars` : `全局偏好 ${globalPrefChars} 字符`);
   if (since && intervalDays > 0 && nowMs - t0 >= intervalDays * 86_400_000 && added + addedJournals >= 1) {
     const days = Math.floor((nowMs - t0) / 86_400_000);
     reasons.push(en ? `${days}d since last consolidation` : `距上次整理已 ${days} 天`);
   }
-  if (expiredCount > 0) reasons.push(en ? `${expiredCount} expired` : `${expiredCount} 条已过期`);
-  if (staleFactCount > 0) reasons.push(en ? `${staleFactCount} stale facts` : `${staleFactCount} 条 fact 超 90 天`);
-  if (pileupCount > 0) reasons.push(en ? `${pileupCount} projects with journal pileup` : `${pileupCount} 个项目 journal 积压`);
+  if (expiredArchivableCount > 0) reasons.push(en ? `${expiredArchivableCount} expired ready to archive` : `${expiredArchivableCount} 条过期可归档`);
+  if (journalArchivableProjects > 0) reasons.push(en ? `${journalArchivableProjects} projects with archivable old journals` : `${journalArchivableProjects} 个项目有旧 journal 可归档`);
   return { due: reasons.length > 0, reasons, since, added, globalPrefChars };
 }
 
@@ -248,6 +297,7 @@ function crossProjectPromotions(live: MemRecord[], d0: string): PromotionCandida
 type Ref = { id: string; title: string };
 export async function consolidationPlan(
   cfg: Pick<Config, 'vault' | 'timezone'> & { cache?: string; lang?: Config['lang']; consolidate?: Config['consolidate'] },
+  all?: MemRecord[],
 ): Promise<
   Due & {
     items: PlanItem[];
@@ -259,7 +309,7 @@ export async function consolidationPlan(
     promotionCandidates: PromotionCandidate[];
   }
 > {
-  const all = await scanAll(cfg);
+  all ??= await scanAll(cfg);
   const due = await consolidationDue(cfg, all);
   const d0 = today(cfg.timezone);
   const t0 = due.since ? Date.parse(due.since) : 0;
@@ -340,9 +390,9 @@ export async function consolidationPlan(
       }
     }
   }
-  // 4) large projects whose project.md L1 overview is empty or stale
+  // 4) large projects whose project.md L1 overview is empty or stale (never overwrite pinned/human-approved or private cards)
   const staleOverviews: StaleOverview[] = [];
-  for (const card of all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active')) {
+  for (const card of all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active' && !r.meta.private && !isFixed(r))) {
     const pid = card.meta.projects?.[0] ?? card.meta.id.slice(4);
     const projRecs = live.filter((r) => !isExpired(r.meta, d0) && r.meta.scope === 'project' && r.meta.projects?.includes(pid));
     if (projRecs.length < OVERVIEW_KNOWLEDGE_TRIGGER) continue;

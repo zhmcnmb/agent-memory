@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { assertSafeSegment } from './model.js';
 
 export type Lang = 'zh' | 'en';
-export const CONSOLIDATE_PROVIDERS = ['pi', 'agy', 'claude', 'openai', 'command'] as const;
+export const CONSOLIDATE_PROVIDERS = ['pi', 'claude', 'openai', 'command'] as const;
 export type ConsolidateProvider = (typeof CONSOLIDATE_PROVIDERS)[number];
 
 export interface ConsolidateConfig {
@@ -15,8 +15,6 @@ export interface ConsolidateConfig {
   provider?: ConsolidateProvider;
   /** Custom model identifier passed to provider CLI or OpenAI-compatible API */
   model?: string;
-  /** Optional reasoning effort (for agy --effort) */
-  effort?: string;
   /** OpenAI-compatible base URL (for provider="openai", e.g. https://api.openai.com/v1) */
   baseUrl?: string;
   /** Environment variable name holding API key for provider="openai" (never store raw secret in config) */
@@ -74,7 +72,6 @@ function mergeConsolidate(fileVal: ConsolidateConfig | undefined, overrideVal: C
   const raw: ConsolidateConfig = { ...(fileVal ?? {}), ...(overrideVal ?? {}) };
   if (env.AMEM_CONSOLIDATE_PROVIDER) raw.provider = env.AMEM_CONSOLIDATE_PROVIDER.trim() as ConsolidateProvider;
   if (env.AMEM_CONSOLIDATE_MODEL) raw.model = env.AMEM_CONSOLIDATE_MODEL.trim();
-  if (env.AMEM_CONSOLIDATE_EFFORT) raw.effort = env.AMEM_CONSOLIDATE_EFFORT.trim();
   if (env.AMEM_CONSOLIDATE_BASE_URL) raw.baseUrl = env.AMEM_CONSOLIDATE_BASE_URL.trim();
   if (env.AMEM_CONSOLIDATE_API_KEY_ENV) raw.apiKeyEnv = env.AMEM_CONSOLIDATE_API_KEY_ENV.trim();
   const envAuto = parseBoolEnv(env.AMEM_CONSOLIDATE_AUTO);

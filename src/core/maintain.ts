@@ -2,17 +2,20 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Config } from './config.js';
-import { isFixed } from './consolidate.js';
-import { byNewest } from './journal.js';
+import {
+  archivableExpired,
+  archivableJournals,
+  DEFAULT_EXPIRED_ARCHIVE_DAYS,
+  DEFAULT_JOURNAL_ARCHIVE_DAYS,
+  DEFAULT_KEEP_JOURNALS,
+} from './consolidate.js';
 import { withLock } from './lock.js';
 import { isoNow, today, type MemRecord } from './model.js';
 import { readReinforce } from './reinforce.js';
 import { recordStat } from './stats.js';
 import { atomicWrite, parseJson, readRecord, resolveInVault, scanAll, serialize } from './vault.js';
 
-export const DEFAULT_KEEP_JOURNALS = 10;
-export const DEFAULT_JOURNAL_ARCHIVE_DAYS = 30;
-export const DEFAULT_EXPIRED_ARCHIVE_DAYS = 14;
+export { DEFAULT_EXPIRED_ARCHIVE_DAYS, DEFAULT_JOURNAL_ARCHIVE_DAYS, DEFAULT_KEEP_JOURNALS };
 const SESSION_TTL_MS = 24 * 3_600_000;
 
 export interface GitSnapshotResult {
@@ -55,13 +58,6 @@ export function gitSnapshotVault(vault: string, message: string): GitSnapshotRes
   return { committed: true, ...(head.ok && head.stdout ? { hash: head.stdout } : {}) };
 }
 
-function daysBetween(olderYmd: string, newerYmd: string): number {
-  const a = Date.parse(`${olderYmd.slice(0, 10)}T00:00:00Z`);
-  const b = Date.parse(`${newerYmd.slice(0, 10)}T00:00:00Z`);
-  if (Number.isNaN(a) || Number.isNaN(b)) return 0;
-  return Math.floor((b - a) / 86_400_000);
-}
-
 async function archiveDirect(cfg: Config, r: MemRecord): Promise<boolean> {
   const dest = `_archive/${r.path}`;
   const destAbs = resolveInVault(cfg.vault, dest);
@@ -100,35 +96,10 @@ export async function maintain(
     const byId = new Map(all.map((r) => [r.meta.id, r]));
 
     // 1) expired records beyond grace period
-    const expiredRecs = all.filter(
-      (r) =>
-        r.meta.status === 'active' &&
-        r.meta.kind !== 'project' &&
-        !r.meta.private &&
-        !isFixed(r) &&
-        !!r.meta.valid_until &&
-        daysBetween(r.meta.valid_until, d0) > expiredArchiveDays,
-    );
+    const expiredRecs = archivableExpired(all, d0, expiredArchiveDays);
 
     // 2) excess old active journals per project
-    const journalsByProj = new Map<string, MemRecord[]>();
-    for (const r of all) {
-      if (r.meta.kind !== 'journal' || r.meta.status !== 'active' || r.meta.private || isFixed(r)) continue;
-      const p = r.meta.projects?.[0] ?? '';
-      if (!p) continue;
-      const list = journalsByProj.get(p) ?? [];
-      list.push(r);
-      journalsByProj.set(p, list);
-    }
-    const journalCut = nowMs - journalArchiveDays * 86_400_000;
-    const journalRecs: MemRecord[] = [];
-    for (const list of journalsByProj.values()) {
-      list.sort(byNewest);
-      for (const r of list.slice(keepJournals)) {
-        const createdMs = Date.parse(r.meta.created);
-        if (!Number.isNaN(createdMs) && createdMs < journalCut) journalRecs.push(r);
-      }
-    }
+    const journalRecs = archivableJournals(all, nowMs, keepJournals, journalArchiveDays);
 
     // 3) unambiguous missing superseded_by back-pointers
     const claimers = new Map<string, MemRecord[]>();

@@ -53,7 +53,7 @@ Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME] [
   maintain [--dry-run] [--no-git]                   deterministic silent maintenance (cold-archive expired/old journals, repair links, GC cache, local git snapshot)
   nudge --agent A [--hook] [--window-hours N]       PreCompact hook: reminder when A wrote nothing recently
   sync [--dry-run] [--prefer vault|target]           copy vault rules/ and skills/ to agents' native files (two-way; runs in brief --hook)
-  consolidate [--done] [--auto] [--provider P] [--model M] [--effort E] [--dry-run] [--force] [--no-git] [--quiet]
+  consolidate [--done] [--auto] [--provider P] [--model M] [--dry-run] [--force] [--no-git] [--quiet]
                                                     inspect consolidation plan, --done marks finished, --auto runs maintain + custom model silently
   stats [--days N]                                  local activity counts (created by agent, recall rate, updates, cleanups)
 
@@ -108,7 +108,6 @@ const OPTIONS = {
   auto: { type: 'boolean' },
   provider: { type: 'string' },
   model: { type: 'string' },
-  effort: { type: 'string' },
   'no-git': { type: 'boolean' },
   quiet: { type: 'boolean' },
   days: { type: 'string' },
@@ -375,7 +374,6 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
           force: v.force === true,
           provider: v.provider as ConsolidateProvider | undefined,
           model: v.model,
-          effort: v.effort,
           gitSnapshot: v['no-git'] ? false : undefined,
         });
         const lines = [
