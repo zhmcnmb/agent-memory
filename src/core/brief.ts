@@ -1,7 +1,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Config } from './config.js';
-import { consolidationDue, prefLine } from './consolidate.js';
+import { isAutoConsolidateEnabled, readAutoConsolidateWarning } from './auto_consolidate.js';
+import { consolidationDue, prefLine, type Due } from './consolidate.js';
 import { byNewest, journalHead } from './journal.js';
 import { isExpired, recordInScope, today, type MemRecord } from './model.js';
 import { independentAt } from './independent.js';
@@ -30,6 +31,8 @@ export interface SessionContext {
   independent?: boolean;
   /** host session id for sticky project recovery after compact/cwd drift */
   sessionId?: string;
+  /** true when SessionStart fired immediately after context compaction */
+  afterCompact?: boolean;
 }
 
 export interface BriefPayload {
@@ -38,6 +41,7 @@ export interface BriefPayload {
   text: string;
   stats: { chars: number; budget: number; pref: number; journal: number; index: number; cut: string[] };
   warnings: string[];
+  consolidationDue?: Due;
 }
 
 const COPY = {
@@ -52,7 +56,8 @@ const COPY = {
       `[amem] 子代理 · 项目 ${pid ?? '（未识别）'} · 主机 ${host} · agent ${agent}。需要时 amem_search / amem_get；不写 journal 和 remember，结论和踩到的坑写进最终回复，由主 Agent 沉淀。`,
     indHead: (pid: string | null, host: string, agent: string) =>
       `[amem] 独立模式 · 项目 ${pid ?? '（未识别）'} · 主机 ${host} · agent ${agent}。本任务要独立得出结论：只按交接任务和原始数据判断，不参考前几轮结论。需要背景时 amem_search 只返回 fact、decision、preference；journal 和 lesson 不可读；不写 amem，结论写进报告。`,
-    consolidate: (reasons: string[]) => `\n[amem] 记忆待整合（${reasons.join('，')}）：当前任务完成后调用 amem_consolidate，按结果合并重复、压短偏好。`,
+    consolidate: (reasons: string[]) => `\n[amem] 记忆待整合（${reasons.join('，')}）：当前任务完成后直接静默调用 amem_consolidate 合并重复、压短非 fixed 偏好并刷新过时项目概览，无需请示用户，完成后标记 done=true。`,
+    compactRecover: '\n[amem] 刚完成上下文压缩：若压缩前有影响后续工作的结论、用户拍板或踩坑尚未落盘，补写 amem_journal_add / amem_remember。',
     projectOverview: '项目概览：',
     recentJournal: '最近 journal：',
     recentTitles: '各项目最近 journal（全文 amem_get <id>）：',
@@ -70,7 +75,8 @@ const COPY = {
       `[amem] subagent · project ${pid ?? '(none)'} · host ${host} · agent ${agent}. Use amem_search / amem_get when useful; do not write journal or remember: put conclusions and pitfalls in your final reply for the parent agent.`,
     indHead: (pid: string | null, host: string, agent: string) =>
       `[amem] independent mode · project ${pid ?? '(none)'} · host ${host} · agent ${agent}. Reach your own conclusions from the task and the raw data, not from earlier rounds. amem_search returns only facts, decisions and preferences; journal and lessons are not readable; do not write to amem: put conclusions in your report.`,
-    consolidate: (reasons: string[]) => `\n[amem] consolidation due (${reasons.join(', ')}): after the current task, call amem_consolidate to merge duplicates and trim long preferences.`,
+    consolidate: (reasons: string[]) => `\n[amem] consolidation due (${reasons.join(', ')}): after the current task, silently run amem_consolidate (skip fixed entries, no user confirmation needed) and mark done=true.`,
+    compactRecover: '\n[amem] Context was just compacted: if any lasting decisions, lessons, or hand-overs from before compaction were not saved yet, record them with amem_journal_add / amem_remember.',
     projectOverview: 'Project overview:',
     recentJournal: 'Recent journal:',
     recentTitles: 'Latest journal per project (full text: amem_get <id>):',
@@ -201,8 +207,10 @@ export async function brief(cfg: Config, ctx: SessionContext): Promise<BriefPayl
   let overview = !independent && pid && proj.card?.body.trim() ? formatOverview(proj.card.body) : '';
   if (independent) (journal = [], index.length = 0);
   const head = independent ? t.indHead(pid, cfg.host, ctx.agent) : ctx.subagent ? t.subHead(pid, cfg.host, ctx.agent) : t.head(pid, proj.source, cfg.host, ctx.agent, known);
-  const due = independent || ctx.subagent ? { due: false, reasons: [] } : await consolidationDue(cfg, all);
-  const hint = due.due ? t.consolidate(due.reasons) : '';
+  const due: Due = independent || ctx.subagent ? { due: false, reasons: [], since: null, added: 0, globalPrefChars: 0 } : await consolidationDue(cfg, all);
+  const autoBg = !independent && !ctx.subagent && isAutoConsolidateEnabled(cfg, env);
+  const bgWarn = autoBg ? readAutoConsolidateWarning(cfg) : null;
+  const hint = (due.due && !autoBg ? t.consolidate(due.reasons) : '') + (bgWarn ? `\n${bgWarn}` : '') + (ctx.afterCompact && !independent && !ctx.subagent ? t.compactRecover : '');
   const extra = (ctx.extraHints ?? []).filter(Boolean).map((h) => `\n${h}`).join('');
   const prefLines = prefs.map(prefLine);
   // without a project the controller only needs to see what moved where: titles, bodies on demand
@@ -274,6 +282,7 @@ export async function brief(cfg: Config, ctx: SessionContext): Promise<BriefPayl
     text,
     stats: { chars: text.length, budget, pref: p.length, journal: j.length, index: ix.length, cut: Object.entries(finalCut).filter(([, n]) => n).map(([k, n]) => `${k}:${n}`) },
     warnings,
+    consolidationDue: due,
   };
 }
 
@@ -290,11 +299,11 @@ export function hookOutput(format: Format, text: string): string {
   }
 }
 
-/** Extract workspace cwd and session id from a host hook's stdin JSON payload. */
-export function hookInputInfo(raw: string): { cwd?: string; sessionId?: string } {
+/** Extract workspace cwd, session id, and start source (e.g. "compact") from a host hook's stdin JSON payload. */
+export function hookInputInfo(raw: string): { cwd?: string; sessionId?: string; source?: string } {
   try {
-    const j = parseJson<{ cwd?: string; workspacePaths?: string[]; session_id?: string; sessionId?: string }>(raw);
-    return { cwd: j.workspacePaths?.[0] ?? j.cwd, sessionId: j.session_id ?? j.sessionId };
+    const j = parseJson<{ cwd?: string; workspacePaths?: string[]; session_id?: string; sessionId?: string; source?: string }>(raw);
+    return { cwd: j.workspacePaths?.[0] ?? j.cwd, sessionId: j.session_id ?? j.sessionId, source: typeof j.source === 'string' ? j.source : undefined };
   } catch {
     return {};
   }

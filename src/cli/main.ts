@@ -4,9 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { expandHome, loadConfig, type Config, type Lang } from '../core/config.js';
+import { expandHome, loadConfig, type Config, type ConsolidateProvider, type Lang } from '../core/config.js';
+import { autoConsolidate, maybeSpawnAutoConsolidate } from '../core/auto_consolidate.js';
 import { doctor, renderDoctor } from '../core/doctor.js';
 import { addJournal, importJournal, journalEntries, renderJournal } from '../core/journal.js';
+import { maintain } from '../core/maintain.js';
 import { KINDS, recordInScope, ulid, type Kind, type MemRecord } from '../core/model.js';
 import { BACKGROUND_KINDS, backgroundKinds, backgroundView, independentAt } from '../core/independent.js';
 import { resolveCanonicalProject, resolveProject } from '../core/project.js';
@@ -32,25 +34,27 @@ Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME] [
                                                    create vault (~/.agent-memory) and config (~/.config/amem/config.json)
   doctor [--cwd DIR]                               check Node, config, vault, cache, project resolution, and lint health
   remember --kind K --title T [--body TEXT|-] [--project P]... [--scope S] [--platform X]...
-           [--agents A]... [--confidence C] [--applies-to T] [--reuse-rule T] [--verified-at D]
+           [--agents A]... [--confidence C] [--applies-to T] [--reuse-rule T] [--verified-at D] [--topic-key KEY]
            [--evidence E]... [--tag T]... [--pinned] [--private] [--supersedes ID]... [--related ID]... [--valid-until D] [--human] [--force]
            project cards: [--alias A]... [--path HOST=DIR]... [--git-remote URL]
   search QUERY [--kind K]... [--project P] [--all] [--expand] [-n|--limit N]
   get ID
-  update ID [--title T] [--body TEXT|-] [--tag T]... [--confidence C] [--pinned] ... [--human]
+  update ID [--title T] [--body TEXT|-] [--tag T]... [--confidence C] [--pinned] [--topic-key KEY] ... [--human]
   supersede OLD_ID --title T [--body TEXT|-] [...remember options]
   approve ID          (humans only: proposed -> active)
   archive ID          (moves to _archive/, recoverable)
-  journal add --project P --title T [--body TEXT|-] [--supersedes JNL_ID]...
+  journal add --project P --title T [--body TEXT|-] [--supersedes JNL_ID]... [--topic-key KEY]
   journal show [PROJECT] [-n|--limit N]
   journal import FILE --project P [--dry-run]
   import pi FILE | codex-summary FILE | codex-memory FILE | codex-notes DIR [--skip S]... [--fact S]...
   import claude DIR --only NAME[:kind]...           native memories -> active records [--project P]... [--dry-run]
   project [--cwd DIR]                               which project this directory belongs to
   lint                                              read-only vault health check (files, chains, links, expiry)
+  maintain [--dry-run] [--no-git]                   deterministic silent maintenance (cold-archive expired/old journals, repair links, GC cache, local git snapshot)
   nudge --agent A [--hook] [--window-hours N]       PreCompact hook: reminder when A wrote nothing recently
   sync [--dry-run] [--prefer vault|target]           copy vault rules/ and skills/ to agents' native files (two-way; runs in brief --hook)
-  consolidate [--done]                              new records + likely duplicates to merge; --done marks it finished
+  consolidate [--done] [--auto] [--provider P] [--model M] [--effort E] [--dry-run] [--force] [--no-git] [--quiet]
+                                                    inspect consolidation plan, --done marks finished, --auto runs maintain + custom model silently
   stats [--days N]                                  local activity counts (created by agent, recall rate, updates, cleanups)
 
 Body: --body - reads stdin. Kinds: ${KINDS.join(', ')}.`;
@@ -77,6 +81,7 @@ const OPTIONS = {
   'reuse-rule': { type: 'string' },
   'verified-at': { type: 'string' },
   'valid-until': { type: 'string' },
+  'topic-key': { type: 'string' },
   related: { type: 'string', multiple: true },
   expand: { type: 'boolean' },
   event: { type: 'string' },
@@ -100,6 +105,12 @@ const OPTIONS = {
   subagent: { type: 'boolean' },
   'dry-run': { type: 'boolean' },
   done: { type: 'boolean' },
+  auto: { type: 'boolean' },
+  provider: { type: 'string' },
+  model: { type: 'string' },
+  effort: { type: 'string' },
+  'no-git': { type: 'boolean' },
+  quiet: { type: 'boolean' },
   days: { type: 'string' },
   only: { type: 'string', multiple: true },
   skip: { type: 'string', multiple: true },
@@ -148,6 +159,7 @@ function rememberInput(v: Values, body: string): RememberInput {
     reuse_rule: v['reuse-rule'],
     verified_at: v['verified-at'],
     valid_until: v['valid-until'],
+    topic_key: v['topic-key'],
     related: v.related,
     evidence: v.evidence,
     tags: v.tag,
@@ -170,6 +182,7 @@ function patchFrom(v: Values, body: string | undefined): Patch {
   if (v['reuse-rule'] !== undefined) p.reuse_rule = v['reuse-rule'];
   if (v['verified-at'] !== undefined) p.verified_at = v['verified-at'];
   if (v['valid-until'] !== undefined) p.valid_until = v['valid-until'] === '' || v['valid-until'] === 'none' ? null : v['valid-until'];
+  if (v['topic-key'] !== undefined) p.topic_key = v['topic-key'] === '' || v['topic-key'] === 'none' ? null : v['topic-key'];
   if (v.related) p.related = v.related;
   if (v.evidence) p.evidence = v.evidence;
   if (v.platform) p.platforms = v.platform;
@@ -297,7 +310,7 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
       if (sub === 'add') {
         const all = await scanAll(cfg);
         const resolved = resolveCanonicalProject(need(v.project?.[0], '--project'), all);
-        const r = await addJournal(cfg, resolved.id, need(v.title, '--title'), (await readBody(v)) ?? '', v.supersedes);
+        const r = await addJournal(cfg, resolved.id, need(v.title, '--title'), (await readBody(v)) ?? '', v.supersedes, v['topic-key']);
         return {
           out: { id: r.meta.id, path: r.path, project: resolved.id, ...(resolved.canonicalizedFrom && { resolved_from: resolved.canonicalizedFrom }) },
           text: `added ${r.meta.id}${resolved.canonicalizedFrom ? ` (project -> ${resolved.id})` : ''}`,
@@ -338,6 +351,16 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
       if (n('error')) process.exitCode = 1;
       return { out: issues, text: [...issues.map((i) => `${i.level.toUpperCase().padEnd(5)} ${i.path}: ${i.msg}`), `${n('error')} errors, ${n('warn')} warnings, ${n('info')} notes`].join('\n') };
     }
+    case 'maintain': {
+      const res = await maintain(cfg, { dryRun: v['dry-run'] === true, gitSnapshot: v['no-git'] ? false : undefined });
+      const lines = [
+        `${res.dryRun ? 'dry-run' : 'maintained'}: expired=${res.archivedExpired.length}, journals=${res.archivedJournals.length}, pointers=${res.repairedPointers.length}, cache_gc=${res.prunedReinforce + res.prunedSessions}, git=${res.snapshot.committed ? res.snapshot.hash ?? 'ok' : res.snapshot.skippedReason ?? 'skipped'}`,
+        ...res.archivedExpired.map((x) => `  archive[expired]: ${x.id} ${x.title} (${x.valid_until})`),
+        ...res.archivedJournals.map((x) => `  archive[journal]: ${x.id} [${x.project}] ${x.title}`),
+        ...res.repairedPointers.map((x) => `  repair[superseded_by]: ${x.id} -> ${x.supersededBy}`),
+      ];
+      return { out: res, text: v.quiet ? '' : lines.join('\n') };
+    }
     case 'sync': {
       if (v.prefer && v.prefer !== 'vault' && v.prefer !== 'target') throw new Error('--prefer must be vault or target');
       const r = await syncAll(cfg, { dryRun: v['dry-run'], prefer: v.prefer as Prefer | undefined });
@@ -346,6 +369,23 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
     }
     case 'consolidate': {
       if (v.done) return { out: { consolidated_at: await markConsolidated(cfg) } };
+      if (v.auto) {
+        const res = await autoConsolidate(cfg, {
+          dryRun: v['dry-run'] === true,
+          force: v.force === true,
+          provider: v.provider as ConsolidateProvider | undefined,
+          model: v.model,
+          effort: v.effort,
+          gitSnapshot: v['no-git'] ? false : undefined,
+        });
+        const lines = [
+          `auto-consolidate [${res.status}] (${res.provider ?? 'none'}/${res.model ?? 'default'}): applied=${res.applied.length}, skipped=${res.skipped.length}, maintain_archived=${res.maintain.archivedExpired.length + res.maintain.archivedJournals.length}`,
+          ...(res.summary ? [`summary: ${res.summary}`] : []),
+          ...res.applied.map((a) => `  + ${a.op}: ${a.target}${a.resultId ? ` -> ${a.resultId}` : ''}`),
+          ...res.skipped.map((s) => `  - ${s.op}: ${s.target} (${s.reason})`),
+        ];
+        return { out: res, text: v.quiet ? '' : lines.join('\n') };
+      }
       const p = await consolidationPlan(cfg);
       const lines = p.items.map((i) => `${i.id} [${i.kind}${i.fixed ? '/fixed' : ''}] ${i.title}\n${i.neighbors.map((n) => `    ~ ${n.id} [${n.kind}] ${n.title}`).join('\n')}`);
       return {
@@ -357,6 +397,7 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
           ...p.expired.map((x) => `expired: ${x.id} ${x.title} (${x.valid_until})`),
           ...p.staleFacts.map((x) => `stale: ${x.id} ${x.title} (${x.verified_at})`),
           ...p.journalPileup.map((j) => `journals: ${j.project} (${j.active} active, ${j.olderThan30d} >30d)`),
+          ...p.staleOverviews.map((o) => `overview: ${o.project} (${o.activeKnowledge} active, ${o.currentLines} lines, ${o.newSinceUpdate} new)`),
           ...p.promotionCandidates.map((c) => `promote[${c.action}]: ${c.id} [${c.kind}] ${c.title} (${c.reason})`),
         ].join('\n'),
       };
@@ -403,7 +444,10 @@ async function runBrief(v: Values): Promise<{ out: unknown; text: string }> {
           ? `[amem] rules/skills sync error: ${s.errors.slice(0, 3).join('; ')}. Run amem sync for details.`
           : `[amem] 规则/技能同步出错：${s.errors.slice(0, 3).join('；')}。运行 amem sync 查看。`,
       );
-    const b = await brief(cfg, { agent, cwd, maxChars, extraHints, subagent: v.subagent === true, independent, sessionId: info.sessionId });
+    const b = await brief(cfg, { agent, cwd, maxChars, extraHints, subagent: v.subagent === true, independent, sessionId: info.sessionId, afterCompact: info.source === 'compact' });
+    if (v.hook && !v.subagent && !independent && b.consolidationDue?.due) {
+      await maybeSpawnAutoConsolidate(cfg, fileURLToPath(import.meta.url), b.consolidationDue);
+    }
     return { out: { ...b, ms: Math.round(performance.now() - t0) }, text: hookOutput(format, b.text) };
   } catch (e) {
     const en = (v.lang ?? process.env.AMEM_LANG)?.toLowerCase().startsWith('en');

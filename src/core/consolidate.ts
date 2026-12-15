@@ -13,7 +13,11 @@ export const NEW_TRIGGER = 20;
 /** Global preferences are injected everywhere; keep them well under the smallest brief budget (codex 4500). */
 export const PREF_CHARS_TRIGGER = 2700;
 export const JOURNAL_PILEUP_TRIGGER = 10;
+export const JOURNAL_DUE_TRIGGER = 15;
+export const DEFAULT_INTERVAL_DAYS = 7;
 export const SKILL_PROMOTE_USES = 5;
+export const OVERVIEW_KNOWLEDGE_TRIGGER = 20;
+const OVERVIEW_STALE_NEW = 5;
 const CROSS_PROJECT_SIM = 0.55;
 const CROSS_PROJECT_MIN_TOKENS = 5;
 const MERGEABLE: Kind[] = ['preference', 'lesson', 'decision', 'fact'];
@@ -71,19 +75,48 @@ export interface Due {
   globalPrefChars: number;
 }
 
-export async function consolidationDue(cfg: Pick<Config, 'vault' | 'timezone'> & { cache?: string; lang?: Config['lang'] }, all?: MemRecord[]): Promise<Due> {
+export async function consolidationDue(
+  cfg: Pick<Config, 'vault' | 'timezone'> & { cache?: string; lang?: Config['lang']; consolidate?: Config['consolidate'] },
+  all?: MemRecord[],
+  nowMs = Date.now(),
+): Promise<Due> {
   all ??= await scanAll(cfg);
-  const d0 = today(cfg.timezone);
+  const d0 = today(cfg.timezone, new Date(nowMs));
   const since = ((await readSpec(cfg)).consolidated_at as string | undefined) ?? null;
   const t0 = since ? Date.parse(since) : 0;
   // what brief would inject: expired and private records do not count
-  const live = all.filter((r) => r.meta.status === 'active' && MERGEABLE.includes(r.meta.kind) && !r.meta.private && !isExpired(r.meta, d0));
+  const liveAll = all.filter((r) => r.meta.status === 'active' && MERGEABLE.includes(r.meta.kind) && !r.meta.private);
+  const live = liveAll.filter((r) => !isExpired(r.meta, d0));
   const added = live.filter((r) => (Date.parse(r.meta.created) || 0) > t0).length;
+  const addedJournals = all.filter((r) => r.meta.status === 'active' && r.meta.kind === 'journal' && !r.meta.private && (Date.parse(r.meta.created) || 0) > t0).length;
   const globalPrefChars = live.filter((r) => r.meta.kind === 'preference' && r.meta.scope === 'global').reduce((n, r) => n + prefLine(r).length + 1, 0);
+  const expiredCount = liveAll.filter((r) => isExpired(r.meta, d0)).length;
+  const staleFactCount = live.filter((r) => isStale(r.meta, d0)).length;
+  const intervalDays = cfg.consolidate?.intervalDays ?? DEFAULT_INTERVAL_DAYS;
+  const keepJournals = cfg.consolidate?.keepJournals ?? JOURNAL_PILEUP_TRIGGER;
+  const cut30d = nowMs - (cfg.consolidate?.journalArchiveDays ?? 30) * 86_400_000;
+  const jByProj = new Map<string, { active: number; old: number }>();
+  for (const r of all) {
+    if (r.meta.kind !== 'journal' || r.meta.status !== 'active' || r.meta.private) continue;
+    const p = r.meta.projects?.[0] ?? '';
+    if (!p) continue;
+    const cur = jByProj.get(p) ?? { active: 0, old: 0 };
+    cur.active++;
+    if ((Date.parse(r.meta.created) || 0) < cut30d) cur.old++;
+    jByProj.set(p, cur);
+  }
+  const pileupCount = [...jByProj.values()].filter((c) => c.active >= JOURNAL_DUE_TRIGGER || (c.active > keepJournals && c.old > 0)).length;
   const en = cfg.lang === 'en';
-  const reasons = [];
+  const reasons: string[] = [];
   if (added >= NEW_TRIGGER) reasons.push(en ? `${added} new records` : `新增 ${added} 条`);
   if (globalPrefChars > PREF_CHARS_TRIGGER) reasons.push(en ? `global preferences ${globalPrefChars} chars` : `全局偏好 ${globalPrefChars} 字符`);
+  if (since && intervalDays > 0 && nowMs - t0 >= intervalDays * 86_400_000 && added + addedJournals >= 1) {
+    const days = Math.floor((nowMs - t0) / 86_400_000);
+    reasons.push(en ? `${days}d since last consolidation` : `距上次整理已 ${days} 天`);
+  }
+  if (expiredCount > 0) reasons.push(en ? `${expiredCount} expired` : `${expiredCount} 条已过期`);
+  if (staleFactCount > 0) reasons.push(en ? `${staleFactCount} stale facts` : `${staleFactCount} 条 fact 超 90 天`);
+  if (pileupCount > 0) reasons.push(en ? `${pileupCount} projects with journal pileup` : `${pileupCount} 个项目 journal 积压`);
   return { due: reasons.length > 0, reasons, since, added, globalPrefChars };
 }
 
@@ -100,6 +133,7 @@ export interface PlanItem {
 }
 
 export interface JournalPileup { project: string; active: number; olderThan30d: number }
+export interface StaleOverview { project: string; id: string; activeKnowledge: number; currentLines: number; newSinceUpdate: number }
 export interface PromotionCandidate {
   id: string;
   kind: Kind;
@@ -213,7 +247,7 @@ function crossProjectPromotions(live: MemRecord[], d0: string): PromotionCandida
 /** Records added since the last consolidation, each with its likely duplicates, for an agent to merge with amem_supersede. */
 type Ref = { id: string; title: string };
 export async function consolidationPlan(
-  cfg: Pick<Config, 'vault' | 'timezone'> & { cache?: string; lang?: Config['lang'] },
+  cfg: Pick<Config, 'vault' | 'timezone'> & { cache?: string; lang?: Config['lang']; consolidate?: Config['consolidate'] },
 ): Promise<
   Due & {
     items: PlanItem[];
@@ -221,6 +255,7 @@ export async function consolidationPlan(
     expired: (Ref & { valid_until: string })[];
     staleFacts: (Ref & { verified_at: string })[];
     journalPileup: JournalPileup[];
+    staleOverviews: StaleOverview[];
     promotionCandidates: PromotionCandidate[];
   }
 > {
@@ -305,7 +340,20 @@ export async function consolidationPlan(
       }
     }
   }
-  return { ...due, items, longPreferences, expired, staleFacts, journalPileup, promotionCandidates };
+  // 4) large projects whose project.md L1 overview is empty or stale
+  const staleOverviews: StaleOverview[] = [];
+  for (const card of all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active')) {
+    const pid = card.meta.projects?.[0] ?? card.meta.id.slice(4);
+    const projRecs = live.filter((r) => !isExpired(r.meta, d0) && r.meta.scope === 'project' && r.meta.projects?.includes(pid));
+    if (projRecs.length < OVERVIEW_KNOWLEDGE_TRIGGER) continue;
+    const currentLines = card.body.trim() ? card.body.trim().split('\n').filter((l) => l.trim()).length : 0;
+    const cardAt = Date.parse(card.meta.updated ?? card.meta.created) || 0;
+    const newSinceUpdate = projRecs.filter((r) => (Date.parse(r.meta.created) || 0) > cardAt).length;
+    if (currentLines === 0 || newSinceUpdate >= OVERVIEW_STALE_NEW) {
+      staleOverviews.push({ project: pid, id: card.meta.id, activeKnowledge: projRecs.length, currentLines, newSinceUpdate });
+    }
+  }
+  return { ...due, items, longPreferences, expired, staleFacts, journalPileup, staleOverviews, promotionCandidates };
 }
 
 export async function markConsolidated(cfg: Pick<Config, 'vault' | 'cache' | 'timezone'>): Promise<string> {

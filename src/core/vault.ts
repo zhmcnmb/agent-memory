@@ -110,7 +110,7 @@ export async function readRecord(vault: string, rel: string): Promise<MemRecord 
   return { meta: meta as Meta, body, doc, path: rel.replaceAll('\\', '/') };
 }
 
-const SKIP_DIRS = new Set(['.obsidian', '.git', '.trash', '_views']);
+const SKIP_DIRS = new Set(['.obsidian', '.git', '.trash', '_views', '_eval']);
 
 /** All record files (vault-relative, forward slashes). `_archive` only when asked. */
 export async function listFiles(vault: string, { archive = false } = {}): Promise<string[]> {

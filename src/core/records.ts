@@ -24,6 +24,7 @@ export interface RememberInput {
   reuse_rule?: string;
   verified_at?: string;
   valid_until?: string | null;
+  topic_key?: string | null;
   evidence?: string[];
   tags?: string[];
   pinned?: boolean;
@@ -53,9 +54,9 @@ export class AmemError extends Error {
 
 export const JOURNAL_MAX_LINES = 5;
 export const KNOWLEDGE_KINDS: Kind[] = ['preference', 'lesson', 'decision', 'fact'];
-const CORE_KEYS = new Set(['amv', 'id', 'kind', 'title', 'status', 'scope', 'projects', 'platforms', 'hosts', 'agents', 'source', 'created', 'updated', 'confidence', 'applies_to', 'reuse_rule', 'verified_at', 'valid_until', 'supersedes', 'superseded_by', 'related', 'evidence', 'tags', 'pinned', 'private', 'approved_by', 'approved_at']);
-const EDITABLE = ['related', 'title', 'confidence', 'applies_to', 'reuse_rule', 'verified_at', 'valid_until', 'evidence', 'tags', 'pinned', 'platforms', 'agents', 'private', 'projects', 'hosts', 'scope'] as const;
-export type Patch = Partial<Pick<Meta, (typeof EDITABLE)[number]>> & { body?: string };
+const CORE_KEYS = new Set(['amv', 'id', 'kind', 'title', 'status', 'scope', 'projects', 'platforms', 'hosts', 'agents', 'source', 'created', 'updated', 'confidence', 'applies_to', 'reuse_rule', 'verified_at', 'valid_until', 'topic_key', 'supersedes', 'superseded_by', 'related', 'evidence', 'tags', 'pinned', 'private', 'approved_by', 'approved_at']);
+const EDITABLE = ['related', 'title', 'confidence', 'applies_to', 'reuse_rule', 'verified_at', 'valid_until', 'topic_key', 'evidence', 'tags', 'pinned', 'platforms', 'agents', 'private', 'projects', 'hosts', 'scope'] as const;
+export type Patch = Partial<Omit<Pick<Meta, (typeof EDITABLE)[number]>, 'topic_key'>> & { topic_key?: string | null; body?: string };
 
 function secretCheck(...parts: unknown[]): void {
   const hits = scan(parts.map((p) => (typeof p === 'string' ? p : JSON.stringify(p ?? ''))).join('\n'));
@@ -133,6 +134,7 @@ export async function remember(cfg: Config, i: RememberInput): Promise<MemRecord
   const clash = Object.keys(i.extra ?? {}).filter((k) => CORE_KEYS.has(k));
   if (clash.length) throw new AmemError('invalid', `extra cannot set core fields: ${clash.join(', ')}`);
   const id = i.id ?? (i.kind === 'project' ? `prj_${i.projects?.[0] ?? title}` : newId(i.kind));
+  const topicKey = typeof i.topic_key === 'string' && i.topic_key.trim() ? i.topic_key.trim() : undefined;
   const meta: Meta = {
     amv: 1,
     id,
@@ -151,6 +153,7 @@ export async function remember(cfg: Config, i: RememberInput): Promise<MemRecord
     ...(i.reuse_rule && { reuse_rule: i.reuse_rule }),
     ...(i.verified_at && { verified_at: i.verified_at }),
     ...(i.valid_until && { valid_until: i.valid_until }),
+    ...(topicKey && { topic_key: topicKey }),
     ...(i.supersedes?.length && { supersedes: [...new Set(i.supersedes)] }),
     ...(i.related?.length && { related: await toWikilinks(cfg, i.related, id) }),
     ...(i.evidence?.length && { evidence: i.evidence }),
@@ -162,9 +165,31 @@ export async function remember(cfg: Config, i: RememberInput): Promise<MemRecord
   };
   const problems = validate(meta);
   if (problems.length) throw new AmemError('invalid', problems.join('; '), problems);
-  secretCheck(meta.title, body, meta.applies_to, meta.reuse_rule, meta.evidence, meta.tags, meta.related, i.extra);
+  secretCheck(meta.title, body, meta.topic_key, meta.applies_to, meta.reuse_rule, meta.evidence, meta.tags, meta.related, i.extra);
   const rel = recordPath(meta, cfg.host);
   return withLock(cfg.cache, async () => {
+    // stable topic_key auto-supersedes existing active record(s) on the same topic/scope/chain
+    if (meta.topic_key && meta.status === 'active' && !meta.supersedes?.length && (KNOWLEDGE_KINDS.includes(meta.kind) || meta.kind === 'journal')) {
+      const wantKey = meta.topic_key.toLowerCase();
+      const all = await scanAll(cfg);
+      const prev = all.filter(
+        (r) =>
+          r.meta.status === 'active' &&
+          r.meta.id !== meta.id &&
+          r.meta.topic_key?.toLowerCase() === wantKey &&
+          chainOf(r.meta.kind) === chainOf(meta.kind) &&
+          sameTopicScope(r.meta, meta),
+      );
+      if (prev.length) {
+        meta.supersedes = prev.map((r) => r.meta.id);
+        if (meta.pinned === undefined && prev.some((r) => r.meta.pinned)) meta.pinned = true;
+        if (!meta.related?.length) {
+          const oldTargets = new Set(prev.flatMap((o) => [o.meta.id, stem(o.path), o.path.replace(/\.md$/, '')]));
+          const inherited = [...new Set(prev.flatMap((o) => o.meta.related ?? []))].filter((ref) => !oldTargets.has(linkTarget(ref)));
+          if (inherited.length) meta.related = inherited;
+        }
+      }
+    }
     if (!i.force && !i.status && KNOWLEDGE_KINDS.includes(meta.kind)) {
       const dups = await findDuplicates(cfg, meta, body);
       if (dups.length) throw new AmemError('conflict', `possible duplicates: ${dups.map((d) => `${d.id} ${d.title}`).join('; ')}; update or supersede one, or pass force`, { possible_duplicates: dups });
@@ -191,6 +216,17 @@ export async function remember(cfg: Config, i: RememberInput): Promise<MemRecord
 }
 
 const chainOf = (k: Kind) => (k === 'journal' || k === 'project' ? k : 'knowledge');
+
+const normList = (xs?: string[]) => [...new Set(xs ?? [])].sort().join('\0');
+function sameTopicScope(a: Meta, b: Meta): boolean {
+  if (a.scope !== b.scope) return false;
+  switch (a.scope) {
+    case 'global': return true;
+    case 'project': return normList(a.projects) === normList(b.projects);
+    case 'platform': return normList(a.platforms) === normList(b.platforms);
+    case 'host': return normList(a.hosts) === normList(b.hosts);
+  }
+}
 
 /**
  * Unified replacement / merge operation for both CLI and MCP.
@@ -235,6 +271,8 @@ export async function supersede(cfg: Config, oldIds: string[], input: SupersedeI
   const oldTargets = new Set(olds.flatMap((o) => [o.meta.id, stem(o.path), o.path.replace(/\.md$/, '')]));
   const inheritedRelated = [...new Set(olds.flatMap((o) => o.meta.related ?? []))].filter((ref) => !oldTargets.has(linkTarget(ref)));
   const verifiedDates = olds.map((o) => o.meta.verified_at).filter((d): d is string => typeof d === 'string').sort();
+  const oldTopicKeys = [...new Set(olds.map((o) => o.meta.topic_key).filter((k): k is string => typeof k === 'string' && k.trim() !== ''))];
+  const topic_key = input.topic_key === null ? undefined : (input.topic_key ?? (oldTopicKeys.length === 1 ? oldTopicKeys[0] : undefined));
 
   return remember(cfg, {
     ...input,
@@ -244,6 +282,7 @@ export async function supersede(cfg: Config, oldIds: string[], input: SupersedeI
     platforms,
     hosts,
     agents,
+    topic_key,
     tags: input.tags ?? union('tags'),
     evidence: input.evidence ?? union('evidence'),
     related: input.related ?? (inheritedRelated.length ? inheritedRelated : undefined),
@@ -325,6 +364,8 @@ export async function update(cfg: Config, id: string, patch: Patch, { byHuman = 
     if (fields.related) fields.related = [...new Set([...(r.meta.related ?? []), ...(await toWikilinks(cfg, fields.related, id))])];
     // a link is not an edit of the content: keep `updated` meaning "the author last changed it"
     const meta = { ...r.meta, ...fields, ...(!linkOnly && { updated: isoNow(cfg.timezone) }) } as Meta;
+    if (fields.topic_key === null || fields.topic_key === '') delete meta.topic_key;
+    else if (typeof fields.topic_key === 'string') meta.topic_key = fields.topic_key.trim();
     const body = newBody === undefined ? r.body : newBody.trim() + '\n';
     if (r.meta.kind === 'journal' && newBody !== undefined && body.trim().split('\n').length > JOURNAL_MAX_LINES)
       throw new AmemError('invalid', `journal body must be at most ${JOURNAL_MAX_LINES} lines; put details in an evidence file`);

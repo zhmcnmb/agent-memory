@@ -31,6 +31,8 @@ export interface Meta {
   reuse_rule?: string;
   verified_at?: string;
   valid_until?: string | null;
+  /** stable key for evolving topics; writing again in the same scope auto-supersedes the previous active entry */
+  topic_key?: string;
   /** links to other records as Obsidian wikilinks `[[file stem]]`, so the vault graph shows them */
   related?: string[];
   supersedes?: string[];
@@ -129,6 +131,14 @@ function projectOf(meta: Meta): string {
 
 const TZ_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
 
+export function validTopicKey(v: unknown): boolean {
+  if (typeof v !== 'string') return false;
+  const s = v.trim();
+  if (!s || s.length > 128) return false;
+  if (/[\s\x00-\x1f<>:"\\|?*]/.test(s) || s.startsWith('/') || s.endsWith('/') || s.includes('..') || s.includes('//')) return false;
+  return true;
+}
+
 /** Returns a list of problems; empty means valid. */
 export function validate(m: Partial<Meta>): string[] {
   const e: string[] = [];
@@ -149,6 +159,7 @@ export function validate(m: Partial<Meta>): string[] {
     return t.getUTCMonth() === mo - 1 && t.getUTCDate() === d;
   };
   if (m.valid_until != null && !day(m.valid_until)) e.push('valid_until must be a real date YYYY-MM-DD');
+  if (m.topic_key != null && !validTopicKey(m.topic_key)) e.push('topic_key must be a compact slash/dash key (1-128 chars, no spaces or ..)');
   const ts = (v: unknown) => {
     if (typeof v !== 'string' || !TZ_ISO.test(v) || Number.isNaN(Date.parse(v))) return false;
     const [y, mo, d] = v.slice(0, 10).split('-').map(Number);
@@ -163,6 +174,8 @@ export function validate(m: Partial<Meta>): string[] {
   if ((m.kind === 'journal' || m.kind === 'project') && m.scope !== 'project') e.push(`${m.kind} must have scope=project`);
   if (m.scope === 'platform' && !m.platforms?.length) e.push('platforms required when scope=platform');
   if (m.scope === 'host' && !m.hosts?.length) e.push('hosts required when scope=host');
+  if ((m.status === 'active' || m.status === 'proposed') && m.scope === 'global' && (m.projects?.length || m.platforms?.length || m.hosts?.length))
+    e.push('scope=global cannot also set projects, platforms or hosts (use scope=project/platform/host or clear them)');
   if (m.kind === 'fact' && !day(m.verified_at)) e.push('fact needs verified_at (a real date YYYY-MM-DD)');
   if (m.pinned != null && typeof m.pinned !== 'boolean') e.push('pinned must be boolean');
   if (m.private != null && typeof m.private !== 'boolean') e.push('private must be boolean');

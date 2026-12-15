@@ -6,8 +6,8 @@ import { redact } from './redact.js';
 import { remember } from './records.js';
 import { scanAll } from './vault.js';
 
-export function addJournal(cfg: Config, project: string, title: string, body: string, supersedes?: string[]): Promise<MemRecord> {
-  return remember(cfg, { kind: 'journal', title, body, projects: [assertSafeSegment(project, 'project id')], supersedes });
+export function addJournal(cfg: Config, project: string, title: string, body: string, supersedes?: string[], topicKey?: string): Promise<MemRecord> {
+  return remember(cfg, { kind: 'journal', title, body, projects: [assertSafeSegment(project, 'project id')], supersedes, ...(topicKey ? { topic_key: topicKey } : {}) });
 }
 
 // compare instants, not strings: Linux and Windows write different UTC offsets

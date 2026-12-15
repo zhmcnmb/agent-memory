@@ -1,5 +1,6 @@
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
+import { isAutoConsolidateEnabled, readAutoConsolidateState } from './auto_consolidate.js';
 import { configCandidates, loadConfig, type Config } from './config.js';
 import { lint } from './lint.js';
 import { resolveProject } from './project.js';
@@ -101,6 +102,17 @@ export async function doctor(
       name: 'stats',
       status: 'ok',
       detail: `7d: ${st.totalCreated} created${byAgent ? ` (${byAgent})` : ''}, ${recall}, active ${st.active}`,
+    });
+
+    const autoOn = isAutoConsolidateEnabled(cfg, env);
+    const lastAuto = readAutoConsolidateState(cfg.cache);
+    const c = cfg.consolidate;
+    const modeDesc = c?.provider ? `${c.provider}/${c.model ?? 'default'} (${autoOn ? 'auto-bg' : 'manual'})` : 'session-silent (no custom model)';
+    const lastDesc = lastAuto ? `; last=${lastAuto.status} at ${lastAuto.lastAttemptAt.slice(0, 16)}${lastAuto.error ? ` (${lastAuto.error.slice(0, 80)})` : ''}` : '';
+    checks.push({
+      name: 'consolidate',
+      status: lastAuto?.status === 'error' ? 'warn' : 'ok',
+      detail: `${modeDesc}${lastDesc}`,
     });
   }
 

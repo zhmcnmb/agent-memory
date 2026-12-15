@@ -34,6 +34,7 @@ const recordFields = {
   confidence: { type: 'string', enum: ['verified', 'inferred'] },
   verified_at: { ...str, description: 'YYYY-MM-DD, required for fact' },
   valid_until: { type: ['string', 'null'], description: 'YYYY-MM-DD last valid day, only if it surely expires; null clears' },
+  topic_key: { type: ['string', 'null'], description: 'stable key for evolving topics (e.g. camera05/thresholds); writing again auto-supersedes previous active entry' },
   related: { ...strs, description: 'ids of records that belong with this one' },
   evidence: { ...strs, description: 'file:line, URL, report path' },
   tags: strs,
@@ -76,8 +77,8 @@ export const TOOLS = [
   },
   {
     name: 'amem_journal_add',
-    description: 'Project journal entry when a result affects later work, the user decides something (incl. scope or permission limits), or work is handed over; not for one-off tasks. Title one sentence; body ≤5 lines 做了/决定/下一步/证据; no commit hashes or sync/commit logs. Further progress on the same task: pass supersedes with the previous entry id instead of adding a parallel entry.',
-    inputSchema: { type: 'object', properties: { project: { ...str, description: 'project id from the brief header' }, title: str, body: str, supersedes: { ...strs, description: 'journal ids this entry replaces' } }, required: ['project', 'title', 'body'] },
+    description: 'Project journal entry when a result affects later work, the user decides something (incl. scope or permission limits), or work is handed over; not for one-off tasks. Title one sentence; body ≤5 lines 做了/决定/下一步/证据; no commit hashes or sync/commit logs. Further progress on the same task: pass supersedes or reuse topic_key instead of adding a parallel entry.',
+    inputSchema: { type: 'object', properties: { project: { ...str, description: 'project id from the brief header' }, title: str, body: str, supersedes: { ...strs, description: 'journal ids this entry replaces' }, topic_key: str }, required: ['project', 'title', 'body'] },
   },
   {
     name: 'amem_journal_show',
@@ -134,6 +135,7 @@ function fields(a: Args) {
     confidence: s(a, 'confidence') as Patch['confidence'],
     verified_at: s(a, 'verified_at'),
     valid_until: a.valid_until === null || a.valid_until === '' ? null : s(a, 'valid_until'),
+    topic_key: a.topic_key === null || a.topic_key === '' ? null : s(a, 'topic_key'),
     related: arr(a, 'related'),
     evidence: arr(a, 'evidence'),
     tags: arr(a, 'tags'),
@@ -285,7 +287,7 @@ export async function callTool(cfg: Config, name: string, a: Args, mode: CallMod
             .sort(byNewest)
             .slice(0, 3)
             .map((x) => ({ id: x.meta.id, title: x.meta.title }));
-      const r = await addJournal(cfg, project, need(a, 'title'), need(a, 'body'), sup);
+      const r = await addJournal(cfg, project, need(a, 'title'), need(a, 'body'), sup, s(a, 'topic_key'));
       const known = projectIds(all);
       return {
         id: r.meta.id,

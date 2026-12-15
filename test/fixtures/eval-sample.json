@@ -1,0 +1,14 @@
+[
+  {
+    "category": "exact-symbol",
+    "query": "ERROR_CODE_42 Windows shim",
+    "expected_ids": ["les_EXAMPLE000000000000000001"],
+    "forbidden_ids": []
+  },
+  {
+    "category": "bilingual-paraphrase",
+    "query": "回收站 删除文件 策略",
+    "expected_ids": ["pref_EXAMPLE00000000000000001"],
+    "forbidden_ids": []
+  }
+]

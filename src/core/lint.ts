@@ -38,6 +38,7 @@ export async function lint(cfg: Pick<Config, 'vault' | 'timezone'>): Promise<Iss
     }
   }
   const byId = new Map<string, MemRecord>();
+  const activeTopics = new Map<string, string>();
   const cards = new Set(recs.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active').map((r) => r.meta.projects?.[0] ?? r.meta.id.slice(4)));
   const g = buildGraph(recs);
   const now = Date.now();
@@ -46,6 +47,13 @@ export async function lint(cfg: Pick<Config, 'vault' | 'timezone'>): Promise<Iss
     if (byId.has(m.id)) add('error', r.path, `duplicate id ${m.id} (also ${byId.get(m.id)!.path})`);
     byId.set(m.id, r);
     for (const p of validate(m)) add('error', r.path, p);
+    if (m.status === 'active' && m.topic_key) {
+      const scopePart = m.scope === 'project' ? (m.projects ?? []).slice().sort().join(',') : m.scope === 'platform' ? (m.platforms ?? []).slice().sort().join(',') : m.scope === 'host' ? (m.hosts ?? []).slice().sort().join(',') : '';
+      const chain = m.kind === 'journal' || m.kind === 'project' ? m.kind : 'knowledge';
+      const tk = `${chain}|${m.scope}|${scopePart}|${m.topic_key.toLowerCase()}`;
+      if (activeTopics.has(tk)) add('warn', r.path, `duplicate active topic_key ${m.topic_key} (also ${activeTopics.get(tk)})`);
+      else activeTopics.set(tk, r.path);
+    }
     if (r.path.startsWith('_archive/') !== (m.status === 'archived')) add('error', r.path, `status ${m.status} does not match location`);
     const relNoArch = r.path.replace(/^_archive\//, '');
     if (m.kind === 'journal' && m.projects?.[0] && !relNoArch.startsWith(`projects/${m.projects[0]}/journal/`))
