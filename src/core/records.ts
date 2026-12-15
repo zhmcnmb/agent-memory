@@ -1,9 +1,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { Config } from './config.js';
 import { linkTarget, stem } from './links.js';
 import { withLock } from './lock.js';
-import { assertSafeSegment, assertTransition, isoNow, newId, recordPath, validate, type Confidence, type Kind, type Meta, type MemRecord, type Scope, type Status } from './model.js';
+import { assertSafeSegment, assertTransition, isExpired, isoNow, newId, recordPath, today, validate, type Confidence, type Kind, type Meta, type MemRecord, type Scope, type Status } from './model.js';
 import { scan } from './redact.js';
 import { passOnReinforce } from './reinforce.js';
 import { hasPolarityConflict, search, similarity } from './search.js';
@@ -125,7 +126,20 @@ export async function get(cfg: Config, id: string): Promise<MemRecord> {
   return { meta, body, path: p };
 }
 
-export async function remember(cfg: Config, i: RememberInput): Promise<MemRecord> {
+// Compare the full snapshot, not `updated`: edits within a second and link-only edits share timestamps.
+export function sameVersion(a: MemRecord, b: MemRecord): boolean {
+  return a.path === b.path && a.body === b.body && isDeepStrictEqual(a.meta, b.meta);
+}
+
+async function checkExpected(cfg: Config, expected: MemRecord[]): Promise<void> {
+  for (const before of expected) {
+    const fresh = await readRecord(cfg.vault, before.path);
+    if (!sameVersion(before, fresh) || isExpired(fresh.meta, today(cfg.timezone)))
+      throw new AmemError('conflict', `${before.meta.id} changed or expired since planning`);
+  }
+}
+
+export async function remember(cfg: Config, i: RememberInput, expected: MemRecord[] = []): Promise<MemRecord> {
   const title = i.title.trim();
   const body = i.body.trim() + '\n';
   if (i.kind === 'journal' && !i.status && body.trim().split('\n').length > JOURNAL_MAX_LINES)
@@ -168,6 +182,7 @@ export async function remember(cfg: Config, i: RememberInput): Promise<MemRecord
   secretCheck(meta.title, body, meta.topic_key, meta.applies_to, meta.reuse_rule, meta.evidence, meta.tags, meta.related, i.extra);
   const rel = recordPath(meta, cfg.host);
   return withLock(cfg.cache, async () => {
+    await checkExpected(cfg, expected);
     // stable topic_key auto-supersedes existing active record(s) on the same topic/scope/chain
     if (meta.topic_key && meta.status === 'active' && !meta.supersedes?.length && (KNOWLEDGE_KINDS.includes(meta.kind) || meta.kind === 'journal')) {
       const wantKey = meta.topic_key.toLowerCase();
@@ -178,7 +193,7 @@ export async function remember(cfg: Config, i: RememberInput): Promise<MemRecord
           r.meta.id !== meta.id &&
           r.meta.topic_key?.toLowerCase() === wantKey &&
           chainOf(r.meta.kind) === chainOf(meta.kind) &&
-          sameTopicScope(r.meta, meta),
+          sameReach(r.meta, meta),
       );
       if (prev.length) {
         meta.supersedes = prev.map((r) => r.meta.id);
@@ -194,8 +209,13 @@ export async function remember(cfg: Config, i: RememberInput): Promise<MemRecord
       const dups = await findDuplicates(cfg, meta, body);
       if (dups.length) throw new AmemError('conflict', `possible duplicates: ${dups.map((d) => `${d.id} ${d.title}`).join('; ')}; update or supersede one, or pass force`, { possible_duplicates: dups });
     }
-    for (const oldId of meta.supersedes ?? [])
-      assertSupersedable(meta, await readRecord(cfg.vault, await findPath(cfg, oldId, { archive: false })), { byHuman: i.byHuman }); // fail before writing anything
+    for (const oldId of meta.supersedes ?? []) {
+      const old = await readRecord(cfg.vault, await findPath(cfg, oldId, { archive: false }));
+      assertSupersedable(meta, old, { byHuman: i.byHuman });
+      // Applies to explicit supersedes and topic_key alike. Only an explicit null clears a deadline.
+      const expiry = old.meta.valid_until;
+      if (i.valid_until === undefined && expiry && (!meta.valid_until || expiry < meta.valid_until)) meta.valid_until = expiry;
+    }
     try {
       await atomicWrite(resolveInVault(cfg.vault, rel), serialize(meta, body), { exclusive: true });
     } catch (e) {
@@ -218,22 +238,15 @@ export async function remember(cfg: Config, i: RememberInput): Promise<MemRecord
 const chainOf = (k: Kind) => (k === 'journal' || k === 'project' ? k : 'knowledge');
 
 const normList = (xs?: string[]) => [...new Set(xs ?? [])].sort().join('\0');
-function sameTopicScope(a: Meta, b: Meta): boolean {
-  if (a.scope !== b.scope) return false;
-  switch (a.scope) {
-    case 'global': return true;
-    case 'project': return normList(a.projects) === normList(b.projects);
-    case 'platform': return normList(a.platforms) === normList(b.platforms);
-    case 'host': return normList(a.hosts) === normList(b.hosts);
-  }
-}
+export const reachKey = (m: Meta) => [m.scope, ...(['projects', 'platforms', 'hosts', 'agents'] as const).map((k) => normList(m[k]))].join('\x1f');
+export const sameReach = (a: Meta, b: Meta) => reachKey(a) === reachKey(b);
 
 /**
  * Unified replacement / merge operation for both CLI and MCP.
  * Keeps reach across merged sources without silent narrowing, permits cross-kind transitions within knowledge
  * records (preference/lesson/decision/fact), and blocks agent supersede of project cards or private records.
  */
-export async function supersede(cfg: Config, oldIds: string[], input: SupersedeInput): Promise<MemRecord> {
+export async function supersede(cfg: Config, oldIds: string[], input: SupersedeInput, expected: MemRecord[] = []): Promise<MemRecord> {
   const ids = [...new Set([...oldIds, ...(input.extraSupersedes ?? [])])];
   if (!ids.length) throw new AmemError('invalid', 'pass old_id or old_ids');
   const olds = await Promise.all(ids.map((id) => get(cfg, id)));
@@ -289,7 +302,7 @@ export async function supersede(cfg: Config, oldIds: string[], input: SupersedeI
     verified_at: input.verified_at ?? (kind === 'fact' ? verifiedDates[0] : undefined),
     pinned: input.pinned ?? (olds.some((o) => o.meta.pinned) ? true : undefined),
     supersedes: olds.map((o) => o.meta.id),
-  });
+  }, expected);
 }
 
 /** A replacement takes over a live record of a compatible kind; anything else forks the chain or retires the wrong record. */
@@ -319,7 +332,7 @@ export async function findDuplicates(cfg: Config, meta: Pick<Meta, 'kind' | 'tit
       if (normTitle(r.meta.title) === wantTitle) seen.set(r.meta.id, { id: r.meta.id, title: r.meta.title, similarity: 1 });
     }
   }
-  for (const h of await search(cfg, { text, kinds: KNOWLEDGE_KINDS, projectId: meta.projects?.[0], limit: 4 }, all)) {
+  for (const h of await search(cfg, { text, kinds: KNOWLEDGE_KINDS, projectId: meta.projects?.[0], limit: 4, graph: false }, all)) {
     if (meta.supersedes?.includes(h.id) || seen.has(h.id)) continue;
     const r = all.find((x) => x.meta.id === h.id)!;
     const other = `${r.meta.title}\n${r.body}`;
@@ -341,11 +354,12 @@ async function applySupersedes(cfg: Config, meta: Meta): Promise<number> {
   return retired;
 }
 
-export async function update(cfg: Config, id: string, patch: Patch, { byHuman = false } = {}): Promise<MemRecord> {
+export async function update(cfg: Config, id: string, patch: Patch, { byHuman = false, expected = [] as MemRecord[] } = {}): Promise<MemRecord> {
   if (!Object.keys(patch).length) throw new AmemError('invalid', 'nothing to update');
   const bad = Object.keys(patch).filter((k) => k !== 'body' && !(EDITABLE as readonly string[]).includes(k));
   if (bad.length) throw new AmemError('invalid', `not editable: ${bad.join(', ')} (use supersede/archive/approve)`);
   return withLock(cfg.cache, async () => {
+    await checkExpected(cfg, expected);
     const r = await readRecord(cfg.vault, await findPath(cfg, id, { archive: false }));
     if (r.meta.status !== 'active' && r.meta.status !== 'proposed') throw new AmemError('forbidden', `${id} is ${r.meta.status}`);
     // trust boundary: an approved preference or private record changes only by a human or through a new proposal
@@ -364,8 +378,10 @@ export async function update(cfg: Config, id: string, patch: Patch, { byHuman = 
     if (fields.related) fields.related = [...new Set([...(r.meta.related ?? []), ...(await toWikilinks(cfg, fields.related, id))])];
     // a link is not an edit of the content: keep `updated` meaning "the author last changed it"
     const meta = { ...r.meta, ...fields, ...(!linkOnly && { updated: isoNow(cfg.timezone) }) } as Meta;
-    if (fields.topic_key === null || fields.topic_key === '') delete meta.topic_key;
-    else if (typeof fields.topic_key === 'string') meta.topic_key = fields.topic_key.trim();
+    if (fields.topic_key !== undefined && !fields.topic_key?.trim()) {
+      delete meta.topic_key;
+      r.doc.delete('topic_key');
+    } else if (typeof fields.topic_key === 'string') meta.topic_key = fields.topic_key.trim();
     const body = newBody === undefined ? r.body : newBody.trim() + '\n';
     if (r.meta.kind === 'journal' && newBody !== undefined && body.trim().split('\n').length > JOURNAL_MAX_LINES)
       throw new AmemError('invalid', `journal body must be at most ${JOURNAL_MAX_LINES} lines; put details in an evidence file`);

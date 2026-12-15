@@ -1,7 +1,8 @@
-import { mkdirSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { readAutoConsolidateState } from '../src/core/auto_consolidate.js';
 import { remember } from '../src/core/records.js';
 import piExtension from '../adapters/pi/index.js';
 
@@ -72,6 +73,33 @@ describe('Pi adapter', () => {
         if (prevEnv[k] === undefined) delete process.env[k];
         else process.env[k] = prevEnv[k];
       }
+    }
+  });
+
+  it('runs due maintenance through the detached CLI only for a normal Pi session', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'amem-pi-'));
+    const cfg = { vault: path.join(root, 'vault'), cache: path.join(root, 'cache'), host: 'host-a', agent: 'pi', file: null };
+    mkdirSync(cfg.vault);
+    const old = await remember(cfg, { kind: 'lesson', title: 'expired', body: 'archive me', valid_until: '2001-01-01' });
+    const config = path.join(root, 'config.json');
+    writeFileSync(config, JSON.stringify({ ...cfg, consolidate: { provider: 'command', command: [process.execPath, '-e', 'process.exit(1)'], gitSnapshot: false } }), 'utf8');
+    try {
+      vi.stubEnv('AMEM_CONFIG', config);
+      vi.stubEnv('AMEM_CACHE', cfg.cache);
+      vi.stubEnv('AMEM_VAULT', cfg.vault);
+      vi.stubEnv('AMEM_SKIP_AUTO_CONSOLIDATE', '0');
+      vi.stubEnv('AMEM_CONSOLIDATE_AUTO', 'true');
+      for (const independent of ['1', '0']) {
+        vi.stubEnv('AMEM_INDEPENDENT', independent);
+        const pi = makeMockPi();
+        piExtension(pi.api);
+        await pi.emit('session_start');
+        if (independent === '1') expect(readAutoConsolidateState(cfg.cache)).toBeNull();
+      }
+      await vi.waitFor(() => expect(readAutoConsolidateState(cfg.cache)?.status).toBe('maintained_only'), { timeout: 4000 });
+      expect(existsSync(path.join(cfg.vault, '_archive', old.path))).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 

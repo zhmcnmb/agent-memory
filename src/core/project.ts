@@ -83,7 +83,7 @@ const looseKey = (s: string) => s.toLowerCase().replace(/[-_\s]+/g, '');
  * (exact match, case-insensitive ID, exact alias, or separator-insensitive ID).
  */
 export function resolveCanonicalProject(input: string, all: MemRecord[]): { id: string; card?: MemRecord; canonicalizedFrom?: string } {
-  const cards = all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active');
+  const cards = all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active' && !r.meta.private);
   const idOf = (c: MemRecord) => c.meta.projects?.[0] ?? c.meta.id.slice(4);
   const trimmed = input.trim();
   const exact = cards.find((c) => idOf(c) === trimmed);
@@ -103,7 +103,7 @@ export function resolveCanonicalProject(input: string, all: MemRecord[]): { id: 
 
 /** Order (architecture 6.1): AMEM_PROJECT → card paths → git remote → directory name / alias → none. */
 export async function resolveProject(cfg: Config, cwd: string, env: Record<string, string | undefined> = process.env, all?: MemRecord[]): Promise<Resolved> {
-  const cards = (all ?? (await scanAll(cfg))).filter((r) => r.meta.kind === 'project' && r.meta.status === 'active');
+  const cards = (all ?? (await scanAll(cfg))).filter((r) => r.meta.kind === 'project' && r.meta.status === 'active' && !r.meta.private);
   const id = (c: MemRecord) => c.meta.projects?.[0] ?? c.meta.id.slice(4);
   if (env.AMEM_PROJECT) return { projectId: env.AMEM_PROJECT, source: 'env', card: cards.find((c) => id(c) === env.AMEM_PROJECT) };
 

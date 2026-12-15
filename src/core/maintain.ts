@@ -5,13 +5,15 @@ import type { Config } from './config.js';
 import {
   archivableExpired,
   archivableJournals,
+  isFixed,
   DEFAULT_EXPIRED_ARCHIVE_DAYS,
   DEFAULT_JOURNAL_ARCHIVE_DAYS,
   DEFAULT_KEEP_JOURNALS,
 } from './consolidate.js';
 import { withLock } from './lock.js';
 import { isoNow, today, type MemRecord } from './model.js';
-import { readReinforce } from './reinforce.js';
+import { editReinforce, readReinforce } from './reinforce.js';
+import { sameVersion } from './records.js';
 import { recordStat } from './stats.js';
 import { atomicWrite, parseJson, readRecord, resolveInVault, scanAll, serialize } from './vault.js';
 
@@ -34,26 +36,40 @@ export interface MaintainResult {
   prunedSessions: number;
 }
 
-function runGit(vault: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
-  const r = spawnSync('git', args, { cwd: vault, encoding: 'utf8', windowsHide: true, timeout: 15_000 });
-  return { ok: r.status === 0, stdout: (r.stdout ?? '').trim(), stderr: (r.stderr ?? '').trim() };
+function runGit(vault: string, args: string[], input?: string): { ok: boolean; stdout: string; stderr: string } {
+  const r = spawnSync('git', args, { cwd: vault, input, encoding: 'utf8', windowsHide: true, timeout: 15_000 });
+  return { ok: r.status === 0, stdout: (r.stdout ?? '').trimEnd(), stderr: (r.stderr ?? '').trim() };
 }
 
 /**
  * Create a local-only git commit snapshot of the vault before automated mutations.
  * Strictly fail-open: non-git vaults, missing identity, or clean trees return a skipped reason without throwing.
  */
-export function gitSnapshotVault(vault: string, message: string): GitSnapshotResult {
+export function gitSnapshotVault(vault: string, message: string, paths: Set<string>): GitSnapshotResult {
+  if (!paths.size) return { committed: false, skippedReason: 'no record changes' };
   if (!existsSync(path.join(vault, '.git'))) return { committed: false, skippedReason: 'no .git directory' };
   const name = runGit(vault, ['config', '--get', 'user.name']);
   if (!name.ok || !name.stdout) return { committed: false, skippedReason: 'git user.name not configured' };
-  const status = runGit(vault, ['status', '--porcelain']);
+  const email = runGit(vault, ['config', '--get', 'user.email']);
+  if (!email.ok || !email.stdout) return { committed: false, skippedReason: 'git user.email not configured' };
+  const status = runGit(vault, ['status', '--porcelain=v1', '--no-renames', '-z', '-uall']);
   if (!status.ok) return { committed: false, skippedReason: status.stderr || 'git status failed' };
-  if (!status.stdout) return { committed: false, skippedReason: 'clean' };
-  const add = runGit(vault, ['add', '-A']);
-  if (!add.ok) return { committed: false, skippedReason: add.stderr || 'git add failed' };
-  const commit = runGit(vault, ['commit', '-m', message, '--no-gpg-sign']);
-  if (!commit.ok) return { committed: false, skippedReason: commit.stderr || 'git commit failed' };
+  // Never absorb an existing staged change, even when a user partially staged a target record.
+  const dirty = status.stdout.split('\0').filter((s) => ['??', ' M', ' D'].includes(s.slice(0, 2)) && paths.has(s.slice(3)));
+  if (!dirty.length) return { committed: false, skippedReason: 'clean or already staged' };
+  const specs = ['--pathspec-from-file=-', '--pathspec-file-nul'];
+  const names = (entries: string[]) => entries.map((s) => s.slice(3) + '\0').join('');
+  const fresh = dirty.filter((s) => s.startsWith('??'));
+  if (fresh.length) {
+    const add = runGit(vault, ['--literal-pathspecs', 'add', '-N', ...specs], names(fresh));
+    if (!add.ok) return { committed: false, skippedReason: add.stderr || 'git add failed' };
+  }
+  const commit = runGit(vault, ['--literal-pathspecs', 'commit', '--only', '-m', message, '--no-gpg-sign', ...specs], names(dirty));
+  if (!commit.ok) {
+    // Undo intent-to-add so failed commits never leave stale ` A` entries in the user's index.
+    if (fresh.length) runGit(vault, ['--literal-pathspecs', 'rm', '--cached', '-q', ...specs], names(fresh));
+    return { committed: false, skippedReason: commit.stderr || 'git commit failed' };
+  }
   const head = runGit(vault, ['rev-parse', '--short', 'HEAD']);
   return { committed: true, ...(head.ok && head.stdout ? { hash: head.stdout } : {}) };
 }
@@ -63,7 +79,7 @@ async function archiveDirect(cfg: Config, r: MemRecord): Promise<boolean> {
   const destAbs = resolveInVault(cfg.vault, dest);
   if (existsSync(destAbs)) return false;
   const fresh = await readRecord(cfg.vault, r.path);
-  if (fresh.meta.status === 'archived') return false;
+  if (!sameVersion(r, fresh)) return false;
   const meta = { ...fresh.meta, status: 'archived' as const, updated: isoNow(cfg.timezone) };
   await atomicWrite(destAbs, serialize(meta, fresh.body, fresh.doc), { exclusive: true });
   await fs.rm(resolveInVault(cfg.vault, fresh.path));
@@ -80,7 +96,7 @@ async function archiveDirect(cfg: Config, r: MemRecord): Promise<boolean> {
  */
 export async function maintain(
   cfg: Config,
-  opts: { dryRun?: boolean; gitSnapshot?: boolean; nowMs?: number } = {},
+  opts: { dryRun?: boolean; gitSnapshot?: boolean; nowMs?: number; changedPaths?: Set<string> } = {},
 ): Promise<MaintainResult> {
   const dryRun = opts.dryRun === true;
   const nowMs = opts.nowMs ?? Date.now();
@@ -116,7 +132,7 @@ export async function maintain(
       if (reps.length !== 1 || archivedIds.has(oldId)) continue;
       const old = byId.get(oldId);
       const rep = reps[0];
-      if (!old) continue;
+      if (!old || old.meta.private || rep.meta.private || isFixed(old)) continue;
       if (old.meta.status === 'superseded' && !old.meta.superseded_by) {
         pointerRepairs.push({ rec: old, supersededBy: rep.meta.id });
       } else if (old.meta.status === 'active' && rep.meta.status === 'active') {
@@ -158,32 +174,41 @@ export async function maintain(
       return { dryRun: true, snapshot, archivedExpired, archivedJournals, repairedPointers, prunedReinforce: deadReinIds.length, prunedSessions };
     }
 
-    if (wantGit && willMutateVault) snapshot = gitSnapshotVault(cfg.vault, 'amem: pre-maintain snapshot');
+    if (wantGit && willMutateVault) {
+      const paths = new Set([...expiredRecs, ...journalRecs, ...pointerRepairs.map((p) => p.rec)].map((r) => r.path));
+      snapshot = gitSnapshotVault(cfg.vault, 'amem: pre-maintain snapshot', paths);
+    }
 
     let cleaned = 0;
     for (const r of expiredRecs) {
       if (await archiveDirect(cfg, r)) {
         archivedExpired.push({ id: r.meta.id, title: r.meta.title, valid_until: r.meta.valid_until! });
+        opts.changedPaths?.add(r.path).add(`_archive/${r.path}`);
         cleaned++;
       }
     }
     for (const r of journalRecs) {
       if (await archiveDirect(cfg, r)) {
         archivedJournals.push({ id: r.meta.id, project: r.meta.projects?.[0] ?? '', title: r.meta.title, created: r.meta.created });
+        opts.changedPaths?.add(r.path).add(`_archive/${r.path}`);
         cleaned++;
       }
     }
     for (const p of pointerRepairs) {
       const fresh = await readRecord(cfg.vault, p.rec.path);
+      if (!sameVersion(p.rec, fresh)) continue;
       const meta = { ...fresh.meta, status: 'superseded' as const, superseded_by: p.supersededBy, updated: isoNow(cfg.timezone) };
       await atomicWrite(resolveInVault(cfg.vault, fresh.path), serialize(meta, fresh.body, fresh.doc));
       repairedPointers.push({ id: p.rec.meta.id, supersededBy: p.supersededBy });
+      opts.changedPaths?.add(p.rec.path);
     }
     if (cleaned > 0) await recordStat(cfg.cache, { cleaned }, cfg.timezone);
 
     if (deadReinIds.length > 0) {
-      for (const id of deadReinIds) delete rein[id];
-      await atomicWrite(path.join(cfg.cache, 'reinforce.json'), JSON.stringify(rein));
+      await editReinforce(cfg.cache, (latest) => {
+        for (const id of deadReinIds) delete latest[id];
+        return true;
+      });
     }
     if (sessNext) {
       await atomicWrite(sessPath, JSON.stringify(sessNext));

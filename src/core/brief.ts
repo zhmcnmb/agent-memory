@@ -4,6 +4,7 @@ import type { Config } from './config.js';
 import { isAutoConsolidateEnabled, readAutoConsolidateWarning } from './auto_consolidate.js';
 import { consolidationDue, prefLine, type Due } from './consolidate.js';
 import { byNewest, journalHead } from './journal.js';
+import { buildGraph } from './links.js';
 import { isExpired, recordInScope, today, type MemRecord } from './model.js';
 import { independentAt } from './independent.js';
 import { resolveProject, type ProjectSource } from './project.js';
@@ -148,22 +149,22 @@ export async function brief(cfg: Config, ctx: SessionContext): Promise<BriefPayl
   const env = ctx.env ?? process.env;
   const independent = ctx.independent === true || independentAt(ctx.cwd, env);
   const all = await scanAll(cfg, { readOnlyCache: independent });
-  let proj = await resolveProject(cfg, ctx.cwd, env, all);
+  const d0 = today(cfg.timezone);
+  const live = all.filter((r) => r.meta.status === 'active' && !r.meta.private && !isExpired(r.meta, d0) && forAgent(r, ctx.agent));
+  let proj = await resolveProject(cfg, ctx.cwd, env, live);
   if (ctx.sessionId) {
     if (proj.projectId) {
       if (!independent) await saveSessionProject(cfg.cache, ctx.sessionId, proj.projectId);
     } else {
       const sticky = await lookupSessionProject(cfg.cache, ctx.sessionId);
       if (sticky) {
-        const card = all.find((r) => r.meta.kind === 'project' && r.meta.status === 'active' && (r.meta.projects?.[0] ?? r.meta.id.slice(4)) === sticky);
+        const card = live.find((r) => r.meta.kind === 'project' && (r.meta.projects?.[0] ?? r.meta.id.slice(4)) === sticky);
         proj = { projectId: sticky, source: 'session', card };
       }
     }
   }
   const pid = proj.projectId;
   const platforms = (proj.card?.meta.platforms as string[] | undefined) ?? [];
-  const d0 = today(cfg.timezone);
-  const live = all.filter((r) => r.meta.status === 'active' && !r.meta.private && !isExpired(r.meta, d0) && forAgent(r, ctx.agent));
   const inScope = (r: MemRecord) => recordInScope(r, pid, platforms, cfg.host);
 
   const prefs = live
@@ -182,30 +183,54 @@ export async function brief(cfg: Config, ctx: SessionContext): Promise<BriefPayl
       return per.get(p)! <= 2;
     });
   }
-  // pinned first, then project records before platform-wide ones, then 30-day half-life reinforcement strength, then recency
-  const reinforce = independent ? {} : await readReinforce(cfg.cache);
-  const now = Date.now();
-  const str = (r: MemRecord) => strengthOf(reinforce[r.meta.id], r.meta.updated ?? r.meta.created, now);
-  const index = pid
-    ? live
-        .filter((r) => ['lesson', 'decision', 'fact'].includes(r.meta.kind) && r.meta.confidence !== 'unverified' && r.meta.scope !== 'global' && inScope(r))
-        .sort((a, b) => {
-          const pinDiff = Number(!!b.meta.pinned) - Number(!!a.meta.pinned);
-          if (pinDiff) return pinDiff;
-          const scopeDiff = Number(a.meta.scope !== 'project') - Number(b.meta.scope !== 'project');
-          if (scopeDiff) return scopeDiff;
-          const sd = str(b) - str(a);
-          if (Math.abs(sd) > 1e-4) return sd;
-          return byNewest(a, b);
-        })
-        .slice(0, 10)
+  const candidates = pid && !independent
+    ? live.filter((r) => ['lesson', 'decision', 'fact'].includes(r.meta.kind) && r.meta.confidence !== 'unverified' && r.meta.scope !== 'global' && inScope(r))
     : [];
+  const index: MemRecord[] = [];
+  if (candidates.length) {
+    const graph = buildGraph(all, d0);
+    const reinforce = await readReinforce(cfg.cache);
+    const now = Date.now();
+    const eligible = new Set(candidates.map((r) => r.meta.id));
+    const recent = new Set(journal.map((r) => r.meta.id));
+    const ranked = candidates.map((r) => {
+      const { id, pinned, scope, created, updated, tags } = r.meta;
+      const links = graph.neighbors(id);
+      const peers = links.filter((e) => eligible.has(e.id));
+      // Only visible in-scope peers count. Cap degree so an old hub cannot monopolize the index.
+      const strength = strengthOf(reinforce[id], updated ?? created, now) * (1 + Math.min(peers.length, 4) * 0.1);
+      const group = (pinned ? 0 : 2) + Number(scope !== 'project');
+      const isRecent = links.some((e) => recent.has(e.id));
+      return { r, group, tier: group * 2 + Number(!isRecent), peers, tags: tags ?? [], strength };
+    }).sort((a, b) => a.tier - b.tier || b.strength - a.strength || byNewest(a.r, b.r));
+    // First cover distinct topics in each tier, then refill before moving to lower-priority tiers.
+    // Carry covered peers/tags across the recent -> non-recent boundary of the same pin/scope group.
+    let prevGroup = -1;
+    let covered = new Set<string>(), tags = new Set<string>();
+    for (let i = 0; i < ranked.length && index.length < 10;) {
+      const { group, tier } = ranked[i];
+      if (group !== prevGroup) (prevGroup = group, covered = new Set(), tags = new Set());
+      const deferred: typeof ranked = [];
+      const mark = (entry: (typeof ranked)[number]) => {
+        index.push(entry.r);
+        for (const e of entry.peers) covered.add(e.id);
+        for (const t of entry.tags) tags.add(t);
+      };
+      while (i < ranked.length && ranked[i].tier === tier) {
+        const entry = ranked[i++];
+        if (!entry.r.meta.pinned && (covered.has(entry.r.meta.id) || entry.tags.some((t) => tags.has(t)))) deferred.push(entry);
+        else mark(entry);
+      }
+      for (const entry of deferred) mark(entry);
+    }
+    index.length = Math.min(index.length, 10);
+  }
 
   const t = COPY[cfg.lang === 'en' ? 'en' : 'zh'];
-  const known = all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active').map((r) => r.meta.projects?.[0] ?? r.meta.id.slice(4));
+  const known = live.filter((r) => r.meta.kind === 'project').map((r) => r.meta.projects?.[0] ?? r.meta.id.slice(4));
   // independent workers get the preferences only: journal, project overview and memory index carry earlier conclusions
-  let overview = !independent && pid && proj.card?.body.trim() ? formatOverview(proj.card.body) : '';
-  if (independent) (journal = [], index.length = 0);
+  const overview = !independent && pid && proj.card ? formatOverview(proj.card.body) : '';
+  if (independent) journal = [];
   const head = independent ? t.indHead(pid, cfg.host, ctx.agent) : ctx.subagent ? t.subHead(pid, cfg.host, ctx.agent) : t.head(pid, proj.source, cfg.host, ctx.agent, known);
   const due: Due = independent || ctx.subagent ? { due: false, reasons: [], since: null, added: 0, globalPrefChars: 0 } : await consolidationDue(cfg, all);
   const autoBg = !independent && !ctx.subagent && isAutoConsolidateEnabled(cfg, env);

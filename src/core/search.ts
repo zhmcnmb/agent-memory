@@ -14,6 +14,13 @@ const CJK_CHAR = /^[\u3400-\u9fff\uf900-\ufaff]$/;
 const CJK_TOKEN = /^[\u3400-\u9fff\uf900-\ufaff]{1,2}$/;
 const ASCII_RUN = /[a-zA-Z0-9][a-zA-Z0-9_.+#/-]*[a-zA-Z0-9+#]|[a-zA-Z0-9]/g;
 const CAMEL_DIGIT = /(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]{2,})|(?<=[a-zA-Z])(?=\d)|(?<=\d)(?=[a-zA-Z])/;
+// Only strip generic file extensions so dotted code symbols (torch.cuda, os.path) keep their right-hand token.
+const FILE_EXT = new Set([
+  'js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx', 'py', 'cs', 'csx', 'cpp', 'cc', 'cxx', 'h', 'hpp',
+  'go', 'rs', 'java', 'kt', 'rb', 'php', 'sh', 'bash', 'ps1', 'bat', 'cmd', 'json', 'jsonc', 'yaml', 'yml',
+  'toml', 'xml', 'ini', 'cfg', 'conf', 'md', 'txt', 'csv', 'tsv', 'log', 'sql', 'html', 'htm', 'css', 'scss',
+  'svg', 'png', 'jpg', 'jpeg', 'bmp', 'webp', 'pdf', 'lock', 'sln', 'csproj', 'vcxproj',
+]);
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 function emitCompoundAscii(raw: string, out: string[]): void {
@@ -134,6 +141,8 @@ export interface Query {
   /** include superseded/archived/private bodies; default false */
   all?: boolean;
   limit?: number;
+  /** Disable relationship scoring for independent workers and internal similarity checks. */
+  graph?: boolean;
   /** attach the linked records (1 hop, both directions) of the top 3 hits */
   expand?: boolean;
 }
@@ -208,18 +217,27 @@ function snippet(r: MemRecord, qTokens: Set<string>): string {
 }
 
 export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<Hit[]> {
-  const qTokens = [...new Set(tokenize(q.text))];
+  const words = q.text.match(ASCII_RUN) ?? [];
+  const compounds = words.filter((w) => tokenize(w).length > 1).map((w) => w.toLowerCase());
+  // A file extension alone (e.g. js in statusline.js) is not evidence for a module.
+  const files = compounds
+    .map((w) => /([^/]+)\.([a-z0-9]{1,5})$/.exec(w))
+    .filter((m): m is RegExpExecArray => m !== null && FILE_EXT.has(m[2]))
+    .map(([file, stem, ext]) => ({ file, stem, ext, parts: stem.split('.').filter((p) => p.length >= 2 || /\d/.test(p)) }));
+  const extensions = new Set(files.map((f) => f.ext).filter((ext) => !words.some((w) => w.toLowerCase() === ext)));
+  const qTokens = [...new Set(tokenize(q.text))].filter((t) => !extensions.has(t));
   if (!qTokens.length) return [];
   const pool = all ?? (await scanAll(cfg));
   const d0 = today(cfg.timezone);
   const records = pool.filter(
     (r) =>
       r.meta.kind !== 'project' &&
-      (q.all || (r.meta.status !== 'superseded' && r.meta.status !== 'archived' && !isExpired(r.meta, d0))) &&
+      (q.all || (!r.meta.private && r.meta.status !== 'superseded' && r.meta.status !== 'archived' && !isExpired(r.meta, d0))) &&
       (!q.kinds?.length || q.kinds.includes(r.meta.kind)),
   );
-  const names = projectNames(pool);
-  const mentioned = mentionedProjects(q.text, pool);
+  const cards = pool.filter((r) => r.meta.kind === 'project' && !r.meta.private && !isExpired(r.meta, d0));
+  const names = projectNames(cards);
+  const mentioned = mentionedProjects(q.text, cards);
   const docs = records.map((r) => {
     const toks = tokenize(docText(r, names));
     const tf = new Map<string, number>();
@@ -236,12 +254,18 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
   const qCjkOnly = qTokens.every((t) => CJK_TOKEN.test(t));
   const qWeakTotal = qTokens.filter((t) => CJK_CHAR.test(t)).length;
   // track clause-level strong tokens so a multi-topic query cannot pass on a single incidental bigram (e.g. "计算" or "能合")
-  const qClauses = q.text
-    .trim()
-    .split(/\s+/)
-    .map((c) => [...new Set(tokenize(c).filter((t) => !CJK_CHAR.test(t)))])
+  const clauses = q.text.trim().split(/\s+/);
+  const qClauses = clauses.map((c) => [...new Set(tokenize(c).filter((t) => !CJK_CHAR.test(t) && !extensions.has(t)))])
     .filter((cs) => cs.length > 0);
+  const repeated = new Set<string>(), seen = new Set<string>();
+  for (const t of qClauses.flat()) {
+    if (seen.has(t)) repeated.add(t);
+    seen.add(t);
+  }
   const hits: Hit[] = [];
+  const borderline = new Map<string, Hit>();
+  const whole = new Set(clauses.filter((s) => s.length >= 2).map((s) => s.toLowerCase()));
+  const useGraph = q.graph !== false && !q.all;
   for (const d of docs) {
     let s = 0;
     let strongMatched = 0;
@@ -254,18 +278,24 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
       else strongMatched++;
       const idf = Math.log(1 + (N - df.get(t)! + 0.5) / (df.get(t)! + 0.5));
       // single CJK characters only break ties; bigrams and words carry the match
-      const w = weak ? 0.2 : 1;
+      const w = weak ? 0.2 : repeated.has(t) ? 1.6 : 1;
       s += (w * idf * f * (K1 + 1)) / (f + K1 * (1 - B + (B * d.len) / avg));
     }
     if (s <= 0) continue;
     // noise gate 1: reject hits that only match incidental single CJK chars (unless a short CJK-only query matched every char)
     if (qHasStrong && strongMatched === 0 && !(qCjkOnly && qWeakTotal <= 4 && weakMatched === qWeakTotal)) continue;
-    // noise gate 2: for multi-clause queries with ≥5 strong tokens, reject hits matching only 1 token in 1 clause
-    if (qClauses.length >= 2 && qStrong.length >= 5 && strongMatched < 2) {
-      const matchedClauses = qClauses.filter((cs) => cs.some((t) => d.tf.has(t))).length;
-      if (matchedClauses < 2) continue;
+    let matched = 0;
+    if (qClauses.length >= 2) {
+      matched = qClauses.filter((cs) => cs.some((t) => d.tf.has(t))).length;
+      if (files.length && matched < 3 && !files.some((f) => d.tf.has(f.file) || d.tf.has(f.stem) || (f.parts.length > 0 && f.parts.every((p) => d.tf.has(p))))) continue;
+      // Overlapping fragments from the same clause are correlated. Keep exact technical identifiers intact.
+      if (matched && matched < strongMatched && !compounds.some((w) => d.tf.has(w))) s *= Math.sqrt(matched / strongMatched);
     }
     const m = d.r.meta;
+    // One weak clause is insufficient by itself. A whole term in the title can be
+    // corroborated by a direct link, but can never seed an expansion of its own.
+    const weak = qClauses.length >= 2 && qStrong.length >= 5 && strongMatched < 2 && matched < 2;
+    if (weak && (!useGraph || !tokenize(m.title).some((t) => whole.has(t) && qSet.has(t)))) continue;
     s *= CONF[m.confidence ?? 'verified'] ?? 1;
     if (m.status === 'proposed') s *= 0.5;
     if (mentioned.size) {
@@ -273,7 +303,7 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
     } else if (q.projectId && m.projects?.includes(q.projectId)) {
       s *= 1.5;
     }
-    hits.push({
+    const hit: Hit = {
       id: m.id,
       kind: m.kind,
       title: m.title,
@@ -285,20 +315,43 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
       ...(m.reuse_rule && { reuse_rule: m.reuse_rule }),
       ...(isExpired(m, d0) && { expired: true as const }),
       ...(isStale(m, d0) && { stale: true as const, verified_at: m.verified_at }),
-    });
+    };
+    if (weak) borderline.set(hit.id, hit);
+    else hits.push(hit);
   }
-  const top = hits.sort((a, b) => b.score - a.score).slice(0, q.limit ?? 10);
-  if (q.expand) {
-    const g = buildGraph(pool);
-    for (const h of top.slice(0, 3)) {
-      const l = g.links(g.get(h.id)!);
-      const linked = new Map<string, Edge>();
-      for (const e of [...l.related, ...l.backlinks]) {
-        const t = g.get(e.id);
-        // same visibility as the hits themselves; nothing already listed
-        if (e.status === 'active' && t && (!q.kinds?.length || q.kinds.includes(t.meta.kind)) && !isExpired(t.meta, d0) && !top.some((x) => x.id === e.id) && !linked.has(e.id)) linked.set(e.id, e);
+  if (!hits.length) return [];
+  hits.sort((a, b) => b.score - a.score);
+  const graph = useGraph || q.expand ? buildGraph(pool, d0) : undefined;
+  if (graph && useGraph) {
+    // Freeze the lexical seeds. Count the strongest vote once, never cascade, and
+    // close at most a quarter of the gap to the seed without displacing it.
+    const support = new Map<string, number>();
+    for (const seed of hits.slice(0, 3)) {
+      if (seed.status !== 'active' || seed.score < hits[0].score * 0.6) continue;
+      for (const e of graph.neighbors(seed.id)) {
+        if (support.has(e.id)) continue;
+        support.set(e.id, seed.score);
+        const candidate = borderline.get(e.id);
+        if (candidate) {
+          // A rare single term can score higher than the lexical seed that rescued it.
+          candidate.score = Math.min(candidate.score, seed.score * 0.75);
+          hits.push(candidate);
+        }
       }
-      if (linked.size) h.linked = [...linked.values()].slice(0, 6);
+    }
+    for (const h of hits) {
+      const vote = support.get(h.id);
+      if (vote && vote > h.score) h.score = Math.round((h.score + 0.25 * Math.min(h.score, vote - h.score)) * 1000) / 1000;
+    }
+    hits.sort((a, b) => b.score - a.score);
+  }
+  const top = hits.slice(0, q.limit ?? 10);
+  if (q.expand && graph) {
+    const listed = new Set(top.map((h) => h.id));
+    for (const h of top.slice(0, 3)) {
+      const linked = graph.neighbors(h.id).filter((e) =>
+        e.kind !== 'project' && (!q.kinds?.length || q.kinds.includes(e.kind)) && !listed.has(e.id));
+      if (linked.length) h.linked = linked.slice(0, 6);
     }
   }
   return top;

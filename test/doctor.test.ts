@@ -46,7 +46,7 @@ describe('init, doctor, expandHome, and project-scoped nudge', () => {
       encoding: 'utf8',
     });
     expect(stRun.status).toBe(0);
-    expect(JSON.parse(stRun.stdout)).toMatchObject({ windowDays: 7, searches: 0, recallRate: null });
+    expect(JSON.parse(stRun.stdout)).toMatchObject({ windowDays: 7, searches: 0, nonEmptyRate: null });
 
     writeFileSync(path.join(vault, '.amv.json'), '{broken');
     const badAmv = await doctor({ cache }, { cwd: root, env: { AMEM_CONFIG: cfgFile } });

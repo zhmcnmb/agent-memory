@@ -169,6 +169,37 @@ describe('brief', () => {
     expect(tight.text.split('\n').at(-1)).toContain(`[amem brief ${tight.stats.chars}/${tightBudget}`);
   });
 
+  it('covers distinct visible topics before refilling related peers and keeps journal anchors in scope', async () => {
+    const cfg = setup();
+    const add = (title: string, day: number, extra = {}) => remember(cfg, {
+      kind: 'lesson', title, body: title, projects: ['P'], created: `2026-01-0${day}T00:00:00Z`, force: true, ...extra,
+    });
+    const anchor = await add('Queue guide', 1, { tags: ['queue'] });
+    const peer = await add('Backpressure', 7, { related: [anchor.meta.id] });
+    const sameTag = await add('Producer', 6, { tags: ['queue'] });
+    const separate = await add('Storage', 4);
+    const pin = await add('Pin', 2, { pinned: true });
+    const hidden = await add('Hidden', 5, { private: true });
+    const away = await add('Away', 8, { projects: ['Q'] });
+    await add('Current task', 9, { kind: 'journal', related: [anchor.meta.id, hidden.meta.id, away.meta.id] });
+    const b = await brief(cfg, { agent: 'pi', cwd: cwdOf(cfg), env: { AMEM_PROJECT: 'P' } });
+    expect(b.text.match(/les_\w+/g)).toEqual([pin, anchor, separate, peer, sameTag].map((r) => r.meta.id));
+    expect(b.stats.chars).toBe(b.text.length);
+    expect(b.stats.index).toBe(5);
+
+    // recent journal-linked records sharing a broad tag still outrank older untagged non-recent records
+    const cfg2 = setup();
+    const r1 = await remember(cfg2, { kind: 'lesson', title: 'Recent 1', body: 'a', projects: ['P'], tags: ['amem', 'search'], created: '2026-01-10T00:00:00Z', force: true });
+    const r2 = await remember(cfg2, { kind: 'lesson', title: 'Recent 2', body: 'b', projects: ['P'], tags: ['amem', 'graph'], created: '2026-01-10T00:00:00Z', force: true });
+    for (let i = 1; i <= 9; i++) {
+      await remember(cfg2, { kind: 'lesson', title: `Old ${i}`, body: 'old', projects: ['P'], created: `2025-01-0${i}T00:00:00Z`, force: true });
+    }
+    await remember(cfg2, { kind: 'journal', title: 'Current', body: 'work', projects: ['P'], related: [r1.meta.id, r2.meta.id], created: '2026-01-11T00:00:00Z', force: true });
+    const b2 = await brief(cfg2, { agent: 'pi', cwd: cwdOf(cfg2), env: { AMEM_PROJECT: 'P' } });
+    const ids2 = b2.text.match(/les_\w+/g) ?? [];
+    expect(ids2.slice(0, 2)).toEqual(expect.arrayContaining([r1.meta.id, r2.meta.id]));
+  });
+
   it('recovers project via sessionId stickiness and honors AMEM_INDEPENDENT env', async () => {
     const cfg = setup();
     await remember(cfg, { kind: 'project', title: 'P', body: '项目概览内容', extra: { paths: { 'host-a': cwdOf(cfg) } } });

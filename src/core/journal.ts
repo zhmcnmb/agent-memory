@@ -16,7 +16,7 @@ export const byNewest = (a: MemRecord, b: MemRecord) => t(b) - t(a) || (a.meta.i
 
 export async function journalEntries(cfg: Config, project?: string, all?: MemRecord[]): Promise<MemRecord[]> {
   return (all ?? (await scanAll(cfg)))
-    .filter((r) => r.meta.kind === 'journal' && r.meta.status === 'active' && (!project || r.meta.projects?.[0] === project))
+    .filter((r) => r.meta.kind === 'journal' && r.meta.status === 'active' && !r.meta.private && (!project || r.meta.projects?.[0] === project))
     .sort(byNewest);
 }
 

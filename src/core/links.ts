@@ -1,12 +1,12 @@
 import path from 'node:path';
-import type { MemRecord } from './model.js';
+import { isExpired, today, type MemRecord } from './model.js';
 
 /**
  * Record graph. Edges are Obsidian wikilinks (frontmatter `related` and `[[...]]` in bodies) plus the supersedes chain,
  * so the vault graph view and agents see the same links. A target resolves by id, vault path, unique file stem, then title;
  * same-title records (a superseded one and its replacement) resolve to the live one.
  */
-export interface Edge { id: string; title: string; kind: string; status: string; via: 'related' | 'link' | 'supersedes' | 'superseded_by' }
+export interface Edge { id: string; title: string; kind: MemRecord['meta']['kind']; status: string; via: 'related' | 'link' | 'project' | 'supersedes' | 'superseded_by' }
 export interface Links { related: Edge[]; backlinks: Edge[]; supersedes: Edge[]; superseded_by: Edge[] }
 
 export const stem = (rel: string) => path.posix.basename(rel, '.md');
@@ -22,7 +22,7 @@ export function wikilinks(r: MemRecord): { target: string; via: 'related' | 'lin
   return out;
 }
 
-export function buildGraph(all: MemRecord[]) {
+export function buildGraph(all: MemRecord[], day = today()) {
   const RANK: Record<string, number> = { active: 0, proposed: 1, superseded: 2, archived: 3 };
   const live = [...all].sort((a, b) => (RANK[a.meta.status] ?? 9) - (RANK[b.meta.status] ?? 9));
   const byId = new Map(all.map((r) => [r.meta.id, r]));
@@ -40,26 +40,48 @@ export function buildGraph(all: MemRecord[]) {
     return byId.get(t) ?? byRel.get(t) ?? byStem.get(t) ?? byTitle.get(t);
   };
   const edge = (r: MemRecord, via: Edge['via']): Edge => ({ id: r.meta.id, title: r.meta.title, kind: r.meta.kind, status: r.meta.status, via });
-  const back = new Map<string, Map<string, Edge>>();
-  for (const r of all)
-    for (const l of wikilinks(r)) {
-      const t = resolve(l.target);
-      if (!t || t === r) continue;
-      if (!back.has(t.meta.id)) back.set(t.meta.id, new Map());
-      if (!back.get(t.meta.id)!.has(r.meta.id)) back.get(t.meta.id)!.set(r.meta.id, edge(r, l.via));
+  // Keep resolve/get literal for lint and history. Only the live view follows replacement chains.
+  const visible = (r: MemRecord) => r.meta.status === 'active' && !r.meta.private && !isExpired(r.meta, day);
+  function current(r?: MemRecord): MemRecord | undefined {
+    const seen = new Set<string>();
+    while (r?.meta.status === 'superseded' && r.meta.superseded_by && !r.meta.private) {
+      if (seen.has(r.meta.id)) return;
+      seen.add(r.meta.id);
+      r = byId.get(r.meta.superseded_by);
     }
-  const ids = (xs: (string | null | undefined)[], via: Edge['via']) => xs.flatMap((x) => (x && byId.has(x) ? [edge(byId.get(x)!, via)] : []));
+    return r && visible(r) ? r : undefined;
+  }
+  const forward = new Map<string, Map<string, Edge>>();
+  const back = new Map<string, Map<string, Edge>>();
+  function add(from: MemRecord, to: MemRecord | undefined, via: Edge['via']) {
+    if (!to || from === to) return;
+    const f = from.meta.id, t = to.meta.id;
+    if (!forward.has(f)) forward.set(f, new Map());
+    if (forward.get(f)!.has(t)) return;
+    forward.get(f)!.set(t, edge(to, via));
+    if (!back.has(t)) back.set(t, new Map());
+    back.get(t)!.set(f, edge(from, via));
+  }
+  for (const r of all) {
+    if (!visible(r)) continue;
+    for (const l of wikilinks(r)) add(r, current(resolve(l.target)), l.via);
+    // Project membership is a virtual edge, not an all-to-all link between every pair of members.
+    for (const p of r.meta.projects ?? []) add(r, current(byId.get(`prj_${p}`)), 'project');
+  }
+  const ids = (xs: (string | null | undefined)[], via: Edge['via']) => xs.flatMap((x) => {
+    const r = x && byId.get(x);
+    return r && !r.meta.private ? [edge(r, via)] : [];
+  });
   return {
     resolve,
     get: (id: string) => byId.get(id),
+    neighbors(id: string): Edge[] {
+      const both = [...(forward.get(id)?.values() ?? []), ...(back.get(id)?.values() ?? [])];
+      return [...new Map(both.filter((e) => e.via !== 'project').map((e) => [e.id, e])).values()];
+    },
     links(r: MemRecord): Links {
-      const related = new Map<string, Edge>();
-      for (const l of wikilinks(r)) {
-        const t = resolve(l.target);
-        if (t && t !== r && !related.has(t.meta.id)) related.set(t.meta.id, edge(t, l.via));
-      }
       return {
-        related: [...related.values()],
+        related: [...(forward.get(r.meta.id)?.values() ?? [])],
         backlinks: [...(back.get(r.meta.id)?.values() ?? [])],
         supersedes: ids(r.meta.supersedes ?? [], 'supersedes'),
         superseded_by: ids([r.meta.superseded_by], 'superseded_by'),

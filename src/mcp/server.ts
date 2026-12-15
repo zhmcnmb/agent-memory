@@ -10,8 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { brief } from '../core/brief.js';
 import { consolidationPlan, markConsolidated } from '../core/consolidate.js';
 import { expandHome, loadConfig, type Config } from '../core/config.js';
-import { addJournal, byNewest, journalEntries, renderJournal } from '../core/journal.js';
-import type { Kind, MemRecord } from '../core/model.js';
+import { addJournal, journalEntries, renderJournal } from '../core/journal.js';
+import { today, type Kind, type MemRecord } from '../core/model.js';
 import { BACKGROUND_KINDS, backgroundKinds, backgroundView, independentAt, INDEPENDENT_TOOLS } from '../core/independent.js';
 import { buildGraph } from '../core/links.js';
 import { resolveCanonicalProject } from '../core/project.js';
@@ -52,7 +52,7 @@ export const TOOLS = [
   {
     name: 'amem_search',
     description: 'Search shared memory before debugging, changing conventions, on unfamiliar modules or errors, when changing direction, or when the user mentions earlier work. Query with the task\'s own words (Chinese as the user said it) plus module/tool names; if nothing relevant comes back, rephrase once.',
-    inputSchema: { type: 'object', properties: { query: str, kinds: KIND_ENUM, project: { ...str, description: 'boost this project (id from the brief header)' }, limit: { type: 'integer' }, expand: { type: 'boolean', description: 'add records linked to the top 3' } }, required: ['query'] },
+    inputSchema: { type: 'object', properties: { query: str, kinds: KIND_ENUM, project: { ...str, description: 'boost this project (id from the brief header)' }, limit: { type: 'integer' }, expand: { type: 'boolean', description: 'show links for the top 3; graph ranking is automatic' } }, required: ['query'] },
   },
   { name: 'amem_get', description: 'Full records with links. id or ids (≤10).', inputSchema: { type: 'object', properties: { id: str, ids: { ...strs, maxItems: 10 } } } },
   {
@@ -149,7 +149,7 @@ const PROJECT_INSTRUCTION_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md'];
 function projectFilesNote(cfg: Config, r: MemRecord, all: MemRecord[]): string | undefined {
   if (r.meta.kind !== 'decision' || r.meta.scope !== 'project' || !r.meta.projects?.length) return undefined;
   const pid = r.meta.projects[0];
-  const card = all.find((c) => c.meta.kind === 'project' && c.meta.status === 'active' && (c.meta.projects?.[0] ?? c.meta.id.slice(4)) === pid);
+  const card = all.find((c) => c.meta.kind === 'project' && c.meta.status === 'active' && !c.meta.private && (c.meta.projects?.[0] ?? c.meta.id.slice(4)) === pid);
   const rawPaths = (card?.meta.paths as Record<string, string | string[]> | undefined)?.[cfg.host];
   if (!rawPaths) return undefined;
   const found: string[] = [];
@@ -164,7 +164,7 @@ function projectFilesNote(cfg: Config, r: MemRecord, all: MemRecord[]): string |
 }
 
 // The server's own cwd is wherever the host spawned it, not the agent's workspace: projects come from the caller.
-const projectIds = (all: MemRecord[]) => all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active').map((r) => r.meta.projects?.[0] ?? r.meta.id.slice(4));
+const projectIds = (all: MemRecord[]) => all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active' && !r.meta.private).map((r) => r.meta.projects?.[0] ?? r.meta.id.slice(4));
 
 /** Independent mode (see independentAt): background kinds only, nothing that carries earlier conclusions, no writes. */
 export interface CallMode { independent?: boolean }
@@ -181,10 +181,9 @@ export async function callTool(cfg: Config, name: string, a: Args, mode: CallMod
       const kinds = arr(a, 'kinds') as Kind[] | undefined;
       const projectId = s(a, 'project');
       const all = await scanAll(cfg, { readOnlyCache: mode.independent === true });
-      const hits = await search(cfg, { text: need(a, 'query'), kinds, projectId, limit: posLimit(a.limit, 8), expand: bool(a, 'expand') === true }, all);
+      const hits = await search(cfg, { text: need(a, 'query'), kinds, projectId, limit: posLimit(a.limit, 8), graph: !mode.independent, expand: bool(a, 'expand') === true }, all);
       if (!mode.independent) {
         await recordStat(cfg.cache, { searches: 1, ...(hits.length > 0 && { found: 1, recalled: hits.length }) }, cfg.timezone);
-        if (hits.length) await reinforceIds(cfg.cache, hits.slice(0, 3).map((h) => h.id), cfg.timezone);
       }
       if (hits.length) return hits;
       const scopeHints = [projectId ? `project=${projectId}` : '', kinds?.length ? `kinds=${kinds.join(',')}` : '', mode.independent ? 'independent' : ''].filter(Boolean);
@@ -195,7 +194,7 @@ export async function callTool(cfg: Config, name: string, a: Args, mode: CallMod
       const ids = [...new Set([...(s(a, 'id') ? [s(a, 'id')!] : []), ...(arr(a, 'ids') ?? [])])];
       if (!ids.length) fail('pass id or ids');
       if (ids.length > 10) fail('at most 10 ids per call');
-      const g = mode.independent ? null : buildGraph(await scanAll(cfg));
+      const g = mode.independent ? null : buildGraph(await scanAll(cfg), today(cfg.timezone));
       let indGraph: ReturnType<typeof buildGraph> | null = null;
       const hitIds: string[] = [];
       const one = async (id: string) => {
@@ -238,7 +237,7 @@ export async function callTool(cfg: Config, name: string, a: Args, mode: CallMod
       const r = await remember(cfg, { kind: kind as Kind, title: need(a, 'title'), body: need(a, 'body'), ...fields(a), supersedes: arr(a, 'supersedes'), force: bool(a, 'force') === true });
       const all = await scanAll(cfg);
       const selfText = `${r.meta.title}\n${r.body}`;
-      const near = await search(cfg, { text: selfText, kinds: DATA_KINDS as Kind[], projectId: r.meta.projects?.[0], limit: 6 }, all);
+      const near = await search(cfg, { text: selfText, kinds: DATA_KINDS as Kind[], projectId: r.meta.projects?.[0], limit: 6, graph: false }, all);
       const linked = new Set([r.meta.id, ...(r.meta.supersedes ?? []), ...(arr(a, 'related') ?? [])]);
       const byId = new Map(all.map((x) => [x.meta.id, x]));
       const neighbors = near
@@ -282,9 +281,8 @@ export async function callTool(cfg: Config, name: string, a: Args, mode: CallMod
       const since24h = Date.now() - 24 * 3_600_000;
       const recentSame = sup?.length
         ? []
-        : all
-            .filter((x) => x.meta.kind === 'journal' && x.meta.status === 'active' && x.meta.projects?.[0] === project && (Date.parse(x.meta.created) || 0) >= since24h)
-            .sort(byNewest)
+        : (await journalEntries(cfg, project, all))
+            .filter((x) => (Date.parse(x.meta.created) || 0) >= since24h)
             .slice(0, 3)
             .map((x) => ({ id: x.meta.id, title: x.meta.title }));
       const r = await addJournal(cfg, project, need(a, 'title'), need(a, 'body'), sup, s(a, 'topic_key'));

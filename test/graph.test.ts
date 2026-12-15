@@ -5,6 +5,9 @@ import { describe, expect, it } from 'vitest';
 import { brief } from '../src/core/brief.js';
 import type { Config } from '../src/core/config.js';
 import { lint } from '../src/core/lint.js';
+import { buildGraph } from '../src/core/links.js';
+import type { MemRecord, Meta } from '../src/core/model.js';
+import { readReinforce } from '../src/core/reinforce.js';
 import { callTool, TOOLS } from '../src/mcp/server.js';
 import { remember, update } from '../src/core/records.js';
 import { search } from '../src/core/search.js';
@@ -15,14 +18,70 @@ function setup(agent = 'codex'): Config {
   return { vault: path.join(root, 'vault'), cache: path.join(root, 'cache'), host: 'host-a', agent, file: null };
 }
 
+function note(id: string, title: string, extra: Partial<Meta> = {}, body = ''): MemRecord {
+  return { path: `lessons/${id}.md`, body, meta: {
+    amv: 1, id, title, kind: 'lesson', scope: 'global', status: 'active',
+    source: { agent: 'pi', host: 'h' }, created: '2026-01-01T08:00:00Z', ...extra,
+  } };
+}
+
 describe('graph, expiry, lint', () => {
+  it('reranks before limit via one visible hop; never replaces the seed, chains votes, or creates a match from nothing', async () => {
+    const cfg = setup();
+    const a = note('les_seed', 'quartz startup timeout', {}, 'See [[les_old]].');
+    const old = note('les_old', 'previous', { status: 'superseded', superseded_by: 'les_b' });
+    const b = note('les_b', 'quartz startup details', { related: ['[[les_c]]'] });
+    const c = note('les_c', 'quartz startup history');
+    const d = note('les_d', 'unrelated memo', { related: ['[[les_seed]]'] });
+    const all = [a, old, c, b, d];
+    const q = { text: 'quartz startup timeout', limit: 2 };
+    const lexical = await search(cfg, { ...q, graph: false }, all);
+    const ranked = await search(cfg, q, all);
+    expect(lexical.map((h) => h.id)).toEqual(['les_seed', 'les_c']);
+    expect(ranked.map((h) => h.id)).toEqual(['les_seed', 'les_b']);
+    expect(ranked[0].score).toBe(lexical[0].score);
+    expect(ranked[1].score).toBeGreaterThan(lexical[1].score);
+    const expanded = await search(cfg, { ...q, expand: true }, all);
+    expect(expanded.map((h) => h.id)).toEqual(ranked.map((h) => h.id));
+    expect(expanded[0].linked?.map((e) => e.id)).toEqual(['les_d']);
+    expect(await search(cfg, { text: 'neutrino resonance' }, all)).toEqual([]);
+  });
+
+  it('recovers only directly corroborated whole terms, not unrelated, filtered, or second-hop records', async () => {
+    const cfg = setup();
+    const a = note('les_seed', 'quartz startup timeout', { related: ['[[les_b]]', '[[les_other]]', '[[dec_c]]'] });
+    const b = note('les_b', 'diagnostics', { related: ['[[les_more]]'] });
+    const all = [a, b, note('les_other', 'unrelated'), note('les_more', 'repair'), note('dec_c', 'repair', { kind: 'decision' })];
+    const q = { text: 'quartz startup timeout diagnostics repair', kinds: ['lesson'] as Meta['kind'][] };
+    expect((await search(cfg, { ...q, graph: false }, all)).map((h) => h.id)).toEqual(['les_seed']);
+    expect((await search(cfg, q, all)).map((h) => h.id)).toEqual(['les_seed', 'les_b']);
+    expect((await search(cfg, { ...q, kinds: ['decision'] }, all))).toEqual([]);
+  });
+
+  it('keeps raw history but resolves live forward/back links through chains, skipping cycles and hidden edges', () => {
+    const replaced = (id: string, by: string) => note(id, id, { status: 'superseded', superseded_by: by });
+    const a = note('les_a', 'Source', { related: ['[[old]]', '[[mid]]', '[[loop]]', '[[secret]]', '[[expired]]'] });
+    const b = note('les_b', 'Live', { supersedes: ['mid'] });
+    const old = replaced('old', 'mid');
+    const g = buildGraph([a, b, old, replaced('mid', 'les_b'), replaced('loop', 'loop'),
+      note('secret', 'Secret', { private: true, related: ['[[les_a]]'] }),
+      note('expired', 'Expired', { valid_until: '2020-01-01' })]);
+    expect(g.resolve('old')).toBe(old);
+    expect(g.links(b).supersedes[0].id).toBe('mid');
+    expect(g.links(a).related.map((e) => e.id)).toEqual(['les_b']);
+    expect(g.links(b).backlinks.map((e) => e.id)).toEqual(['les_a']);
+    expect(g.neighbors('les_a').map((e) => e.id)).toEqual(['les_b']);
+  });
   it('stores related ids as Obsidian links, returns links both ways, and lets any agent add links', async () => {
     const cfg = setup();
     const a = await remember(cfg, { kind: 'lesson', title: '配置文件先校验格式', body: '先调用 parseConfigHeader 再解析内容。' });
     const b = await remember(cfg, { kind: 'fact', title: '路径解析统一转正斜杠', body: 'normalizeWorkspacePath 与跨平台规则一致。', verified_at: '2026-01-02', related: [a.meta.id] });
     expect(readFileSync(path.join(cfg.vault, b.path), 'utf8')).toContain(`related: [ "[[${path.basename(a.path, '.md')}]]" ]`);
 
+    await callTool(cfg, 'amem_search', { query: '配置文件先校验格式' });
+    expect(await readReinforce(cfg.cache)).toEqual({});
     const got = (await callTool(cfg, 'amem_get', { ids: [a.meta.id, b.meta.id, 'les_NOPE'] })) as any[];
+    expect((await readReinforce(cfg.cache))[a.meta.id].uses).toBe(1);
     expect(got[0].links.backlinks).toMatchObject([{ id: b.meta.id, via: 'related' }]);
     expect(got[1].links.related).toMatchObject([{ id: a.meta.id }]);
     expect(got[2]).toEqual({ id: 'les_NOPE', error: 'not_found' });
@@ -53,8 +112,24 @@ describe('graph, expiry, lint', () => {
     expect(((await callTool(cfg, 'amem_get', { id: j[0] }, ind)) as any).error).toMatch(/not readable/);
     const bg = (await callTool(cfg, 'amem_search', { query: '第一条', kinds: ['journal', 'fact'] }, ind)) as any;
     expect(typeof bg === 'string' || bg.every((h: any) => h.kind === 'fact')).toBe(true);
+    const project = await callTool(cfg, 'amem_get', { id: card.meta.id }) as any;
+    expect(project.links.backlinks.filter((e: any) => e.via === 'project')).toHaveLength(6);
     expect(around).toContain('第一条');
     expect(around).not.toContain('第六条');
+  });
+
+  it('keeps private journals and project cards out of listings, around, recent hints and brief', async () => {
+    const cfg = setup();
+    await remember(cfg, { kind: 'project', title: 'hidden-card', body: 'private overview', private: true });
+    const r = await remember(cfg, { kind: 'journal', projects: ['P'], title: 'secret journal', body: 'private progress', private: true });
+    expect(await callTool(cfg, 'amem_journal_show', {})).toBe('(no entries)');
+    await expect(callTool(cfg, 'amem_journal_show', { project: 'P', around: r.meta.id })).rejects.toThrow(/no journal/);
+    const added = await callTool(cfg, 'amem_journal_add', { project: 'P', title: 'visible', body: 'public' });
+    expect(JSON.stringify(added)).not.toMatch(/secret journal|hidden-card/);
+    expect(await callTool(cfg, 'amem_get', { id: r.meta.id })).not.toHaveProperty('body');
+    const b = await brief(cfg, { agent: 'pi', cwd: cfg.vault, env: { AMEM_PROJECT: 'hidden-card' } });
+    expect(b.text).not.toContain('private overview');
+    expect((await brief(cfg, { agent: 'pi', cwd: cfg.vault, env: {} })).text).not.toMatch(/hidden-card|secret journal/);
   });
 
   it('hides expired records from brief and search, rejects bad dates, and lint reports what brief skips', async () => {

@@ -72,7 +72,21 @@ describe('scan cache, half-life reinforcement, and activity stats', () => {
     expect((await readReinforce(cfg.cache)).les_DEST.uses).toBe(6);
   });
 
-  it('stats tracks created/updated/cleaned/recall rate, backfills old files, and never overwrites corrupt stats.json', async () => {
+  it('does not lose concurrent stats, direct reads or inherited reinforcement', async () => {
+    const cfg = setup();
+    await reinforceIds(cfg.cache, ['old']);
+    const ids = ['one', 'two', 'three', 'four'];
+    await Promise.all([
+      ...ids.map(() => recordStat(cfg.cache, { searches: 1 }, cfg.timezone)),
+      ...ids.map((id) => reinforceIds(cfg.cache, [id])),
+      passOnReinforce(cfg.cache, 'replacement', ['old']),
+    ]);
+    expect((await getStats(cfg)).searches).toBe(ids.length);
+    const counts = await readReinforce(cfg.cache);
+    for (const id of [...ids, 'old', 'replacement']) expect(counts[id]?.uses).toBe(1);
+  });
+
+  it('stats tracks created/updated/cleaned/nonempty rate, backfills old files, and never overwrites corrupt stats.json', async () => {
     const cfg = setup('claude');
     const a = await remember(cfg, { kind: 'lesson', title: '统计记录一', body: '正文一。' });
     await update(cfg, a.meta.id, { body: '正文一改。' });
@@ -86,8 +100,8 @@ describe('scan cache, half-life reinforcement, and activity stats', () => {
     expect(rep.cleaned).toBe(1);
     expect(rep.searches).toBe(2);
     expect(rep.found).toBe(1);
-    expect(rep.recallRate).toBe(50);
-    expect(renderStats(rep)).toContain('recall  : 50% (1/2, 3 hits)');
+    expect(rep.nonEmptyRate).toBe(50);
+    expect(renderStats(rep)).toContain('nonempty: 50% (1/2, 3 hits)');
 
     // corrupt stats.json is never overwritten
     const sf = path.join(cfg.cache, 'stats.json');

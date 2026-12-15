@@ -5,6 +5,7 @@ import { byNewest } from './journal.js';
 import { buildGraph } from './links.js';
 import { withLock } from './lock.js';
 import { isExpired, isoNow, isStale, today, type Kind, type MemRecord } from './model.js';
+import { sameVersion } from './records.js';
 import { readReinforce } from './reinforce.js';
 import { baseTokens, hasPolarityConflict, search } from './search.js';
 import { atomicWrite, parseJson, scanAll } from './vault.js';
@@ -126,20 +127,29 @@ export function archivableJournals(
   return out;
 }
 
-export async function consolidationDue(
-  cfg: Pick<Config, 'vault' | 'timezone'> & { cache?: string; lang?: Config['lang']; consolidate?: Config['consolidate'] },
-  all?: MemRecord[],
-  nowMs = Date.now(),
-): Promise<Due> {
-  all ??= await scanAll(cfg);
+type PlanConfig = Pick<Config, 'vault' | 'timezone'> & Partial<Pick<Config, 'cache' | 'lang' | 'consolidate'>>;
+
+export async function consolidationDue(cfg: PlanConfig, all?: MemRecord[], nowMs = Date.now()): Promise<Due> {
+  return (await inspectWindow(cfg, all ?? await scanAll(cfg), nowMs)).due;
+}
+
+async function inspectWindow(cfg: PlanConfig, all: MemRecord[], nowMs: number) {
   const d0 = today(cfg.timezone, new Date(nowMs));
-  const since = ((await readSpec(cfg)).consolidated_at as string | undefined) ?? null;
+  const spec = await readSpec(cfg);
+  const since = (spec.consolidated_at as string | undefined) ?? null;
   const t0 = since ? Date.parse(since) : 0;
+  const pending = new Set(Array.isArray(spec.consolidation_pending) ? spec.consolidation_pending : []);
+  const boundary = new Set(Array.isArray(spec.consolidated_boundary) ? spec.consolidated_boundary : []);
+  const unprocessed = (r: MemRecord) => {
+    const created = Date.parse(r.meta.created);
+    return pending.has(r.meta.id) || created > t0 || (created === t0 && !boundary.has(r.meta.id));
+  };
   // what brief would inject: expired and private records do not count
   const liveAll = all.filter((r) => r.meta.status === 'active' && MERGEABLE.includes(r.meta.kind) && !r.meta.private);
   const live = liveAll.filter((r) => !isExpired(r.meta, d0));
-  const added = live.filter((r) => (Date.parse(r.meta.created) || 0) > t0).length;
-  const addedJournals = all.filter((r) => r.meta.status === 'active' && r.meta.kind === 'journal' && !r.meta.private && (Date.parse(r.meta.created) || 0) > t0).length;
+  const additions = live.filter(unprocessed);
+  const added = additions.length;
+  const addedJournals = all.filter((r) => r.meta.status === 'active' && r.meta.kind === 'journal' && !r.meta.private && unprocessed(r)).length;
   const globalPrefs = live.filter((r) => r.meta.kind === 'preference' && r.meta.scope === 'global');
   const globalPrefChars = globalPrefs.reduce((n, r) => n + prefLine(r).length + 1, 0);
   const shortenableGlobalPrefs = globalPrefs.filter((r) => !isFixed(r) && firstPara(r.body, 1000).length > 150);
@@ -149,7 +159,7 @@ export async function consolidationDue(
   const prefNeedsPass =
     globalPrefChars > PREF_CHARS_TRIGGER &&
     shortenableGlobalPrefs.length > 0 &&
-    (intervalElapsed || shortenableGlobalPrefs.some((r) => (Date.parse(r.meta.created) || 0) > t0));
+    (intervalElapsed || shortenableGlobalPrefs.some(unprocessed));
   const expiredArchiveDays = cfg.consolidate?.expiredArchiveDays ?? DEFAULT_EXPIRED_ARCHIVE_DAYS;
   const keepJournals = cfg.consolidate?.keepJournals ?? DEFAULT_KEEP_JOURNALS;
   const journalArchiveDays = cfg.consolidate?.journalArchiveDays ?? DEFAULT_JOURNAL_ARCHIVE_DAYS;
@@ -166,7 +176,7 @@ export async function consolidationDue(
   }
   if (expiredArchivableCount > 0) reasons.push(en ? `${expiredArchivableCount} expired ready to archive` : `${expiredArchivableCount} 条过期可归档`);
   if (journalArchivableProjects > 0) reasons.push(en ? `${journalArchivableProjects} projects with archivable old journals` : `${journalArchivableProjects} 个项目有旧 journal 可归档`);
-  return { due: reasons.length > 0, reasons, since, added, globalPrefChars };
+  return { due: { due: reasons.length > 0, reasons, since, added, globalPrefChars }, additions };
 }
 
 export interface PlanItem {
@@ -310,17 +320,16 @@ export async function consolidationPlan(
   }
 > {
   all ??= await scanAll(cfg);
-  const due = await consolidationDue(cfg, all);
+  const { due, additions } = await inspectWindow(cfg, all, Date.now());
   const d0 = today(cfg.timezone);
-  const t0 = due.since ? Date.parse(due.since) : 0;
   const live = all.filter((r) => r.meta.status === 'active' && MERGEABLE.includes(r.meta.kind) && !r.meta.private);
   // keep active project cards in the search pool so project aliases resolve during neighbor lookup
   const pool = all.filter((r) => r.meta.status === 'active' && !r.meta.private && (MERGEABLE.includes(r.meta.kind) || r.meta.kind === 'project'));
   const items: PlanItem[] = [];
-  for (const r of live.filter((r) => (Date.parse(r.meta.created) || 0) > t0 && !isExpired(r.meta, d0))) {
+  for (const r of additions) {
     const hits = await search(
       cfg as Config,
-      { text: `${r.meta.title}\n${firstPara(r.body, 300)}`, kinds: MERGEABLE, projectId: r.meta.projects?.[0], limit: 4 },
+      { text: `${r.meta.title}\n${firstPara(r.body, 300)}`, kinds: MERGEABLE, projectId: r.meta.projects?.[0], limit: 4, graph: false },
       pool,
     );
     items.push({
@@ -335,7 +344,7 @@ export async function consolidationPlan(
     });
   }
   const longPreferences = live
-    .filter((r) => r.meta.kind === 'preference' && firstPara(r.body, 1000).length > 150)
+    .filter((r) => r.meta.kind === 'preference' && !isExpired(r.meta, d0) && firstPara(r.body, 1000).length > 150)
     .map((r) => ({ id: r.meta.id, title: r.meta.title, chars: firstPara(r.body, 1000).length, ...(isFixed(r) && { fixed: true as const }) }));
   // still active but past valid_until / unverified for 90 days: renew, supersede or archive
   const expired = live.filter((r) => isExpired(r.meta, d0)).map((r) => ({ id: r.meta.id, title: r.meta.title, valid_until: r.meta.valid_until! }));
@@ -358,12 +367,11 @@ export async function consolidationPlan(
     .sort((a, b) => b.active - a.active);
 
   // 1) stable, highly connected global rules/lessons -> rules/ (AGENTS.md)
-  const g = buildGraph(all);
+  const g = buildGraph(all, d0);
   const promotionCandidates: PromotionCandidate[] = [];
   for (const r of live) {
     if (isExpired(r.meta, d0) || r.meta.scope !== 'global') continue;
-    const links = g.links(r);
-    const deg = links.related.length + links.backlinks.length;
+    const deg = g.neighbors(r.meta.id).length;
     if (r.meta.kind === 'preference' && (deg >= 2 || r.meta.pinned)) {
       promotionCandidates.push({ id: r.meta.id, kind: r.meta.kind, title: r.meta.title, action: 'promote_rules', reason: deg >= 2 ? `global preference with ${deg} links` : 'pinned global preference' });
     } else if ((r.meta.kind === 'lesson' || r.meta.kind === 'decision') && deg >= 3) {
@@ -392,7 +400,7 @@ export async function consolidationPlan(
   }
   // 4) large projects whose project.md L1 overview is empty or stale (never overwrite pinned/human-approved or private cards)
   const staleOverviews: StaleOverview[] = [];
-  for (const card of all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active' && !r.meta.private && !isFixed(r))) {
+  for (const card of all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active' && !r.meta.private && !isExpired(r.meta, d0) && !isFixed(r))) {
     const pid = card.meta.projects?.[0] ?? card.meta.id.slice(4);
     const projRecs = live.filter((r) => !isExpired(r.meta, d0) && r.meta.scope === 'project' && r.meta.projects?.includes(pid));
     if (projRecs.length < OVERVIEW_KNOWLEDGE_TRIGGER) continue;
@@ -406,10 +414,23 @@ export async function consolidationPlan(
   return { ...due, items, longPreferences, expired, staleFacts, journalPileup, staleOverviews, promotionCandidates };
 }
 
-export async function markConsolidated(cfg: Pick<Config, 'vault' | 'cache' | 'timezone'>): Promise<string> {
+export async function markConsolidated(cfg: Pick<Config, 'vault' | 'cache' | 'timezone'>, reviewed?: ReadonlyMap<string, MemRecord>): Promise<string> {
   return withLock(cfg.cache, async () => {
+    const spec = await readSpec(cfg, { strict: true });
     const at = isoNow(cfg.timezone);
-    await atomicWrite(specPath(cfg), JSON.stringify({ ...(await readSpec(cfg, { strict: true })), consolidated_at: at }, null, 2) + '\n');
+    // Only retain exceptions to the timestamp: concurrent arrivals/edits, and IDs seen in its last second.
+    const pending: string[] = [], boundary: string[] = [];
+    for (const r of await scanAll(cfg)) {
+      const { id, status, kind, created } = r.meta;
+      if (status !== 'active' || kind === 'project' || r.meta.private) continue;
+      const before = reviewed?.get(id);
+      if (reviewed && (!before || !sameVersion(before, r))) pending.push(id);
+      else if (Date.parse(created) === Date.parse(at)) boundary.push(id);
+    }
+    spec.consolidated_at = at;
+    spec.consolidation_pending = pending.length ? pending : undefined;
+    spec.consolidated_boundary = boundary.length ? boundary : undefined;
+    await atomicWrite(specPath(cfg), JSON.stringify(spec, null, 2) + '\n');
     return at;
   });
 }

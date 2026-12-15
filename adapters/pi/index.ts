@@ -3,6 +3,8 @@
  * (Pi has no MCP). Reuses the MCP server's tool schemas and handlers; requires `npm run build` in the package root.
  * Install: add the absolute path of this file to `packages` in ~/.pi/agent/settings.json.
  */
+import { fileURLToPath } from 'node:url';
+import { maybeSpawnAutoConsolidate } from '../../dist/core/auto_consolidate.js';
 import { brief } from '../../dist/core/brief.js';
 import { loadConfig } from '../../dist/core/config.js';
 import { syncAll } from '../../dist/core/sync.js';
@@ -38,6 +40,9 @@ export default function (pi: any) {
       const b = await brief(c, { agent: 'pi', cwd: process.cwd(), extraHints, independent });
       snapshot = b.text;
       sessionProjectId = b.projectId;
+      if (!independent && b.consolidationDue?.due) {
+        await maybeSpawnAutoConsolidate(c, fileURLToPath(new URL('../../dist/cli/main.js', import.meta.url)), b.consolidationDue);
+      }
     } catch (e) {
       snapshot = `[amem] brief failed (skipped): ${(e as Error).message}`;
     }

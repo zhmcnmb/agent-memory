@@ -86,7 +86,7 @@ amem supersede <OLD_ID> --title "新标题" --body "修订后的结论"
 amem consolidate
 amem consolidate --done
 
-# 查看本地活动统计（按 agent 写入量、检索命中率、更新/清理计数）
+# 查看本地活动统计（按 agent 写入量、检索非空率、更新/清理计数）
 amem stats --days 7
 
 # 只读健康检查（断链、重复 ID、状态/位置不一致、.amv.json、规则与冲突副本）
@@ -97,6 +97,21 @@ amem sync --dry-run
 ```
 
 > 使用 `--body -` 可从标准输入读取多行正文；所有命令均支持 `--json` 输出与 `--lang zh|en`。
+
+## 图谱检索与评测
+
+不需要启动 Obsidian。`amem` 从 Markdown 的 `related` 和正文 `[[链接]]` 构建双向图。正常检索先用 BM25 找候选，再用靠前结果的一跳关系重排；只有标题匹配完整查询词的弱候选才可能由关联补回。不会沿图递归扩散。`--expand` / `expand: true` 仅控制是否额外显示关联标题。独立模式、历史查询和内部查重不使用图谱加分。
+
+- 有效关联沿 `superseded_by` 指向当前版本，反链同步解析；直接 `get` 旧 ID 仍能查看历史。`projects` 在读取时连接项目卡与成员（含 journal），不会向 Markdown 批量写链接，也不会把同项目所有记录视为相似。
+- 开场索引在置顶、作用域优先的前提下兼顾近期日志的显式关联、有效邻居、读取热度和时间，优先覆盖不同关联与标签主题。搜索曝光不增加热度，读取全文才计入。
+- `stats` 的 `nonEmptyRate` 只是返回非空结果的比例。用 `node scripts/eval-search.mjs <queries.json>` 评测，追加 `--no-graph` 对照仅词法检索。格式见 `test/fixtures/eval-sample.json`，请替换为本库 ID。正例按每条查询召回的目标比例求平均；`expected_ids: []` 单独统计应为空的查询；`forbidden_ids` 检查前 8 条。
+
+## 静默整理与写入边界
+
+- 配置自动整理后，Pi 普通会话和 CLI `brief --hook` 在到期时共用本机 6 小时启动冷却。独立模式不触发。`amem maintain --dry-run` 只预览确定性维护；`amem consolidate --auto --dry-run` 仍可能调用配置的模型。
+- 整理按条数和字符预算分批。单条正文超过 8,000 字符时不发送、不截断。每批只能操作本批候选。自动合并要求类型和适用范围相同，不把经验升级为偏好。所有批次返回可解析结果后才开始语义写入；写锁内重读并核对版本。期间新增或修改的知识留待下轮，其他记录不因同秒时间戳而漏掉。
+- 本地 Git 快照只选本次涉及的 Markdown 路径，不包含规则、技能、配置或用户已暂存的改动。统计与热度分别使用本机进程锁，不提供跨主机分布式锁。
+- `supersede` 和同 `topic_key` 取代默认继承最早有效期；显式 `valid_until: null`（CLI `--valid-until none`）才清除。私密日志不在列表中显示；MCP 和普通 CLI `get` 只返回私密记录的 ID、标题和私密标记。
 
 ## 宿主接入
 
@@ -115,7 +130,7 @@ amem sync --dry-run
 | 工具 | 说明 |
 |---|---|
 | `amem_brief` | 获取当前项目开场上下文 |
-| `amem_search` | 按关键词检索共享记忆，支持按类型过滤、按项目加权与 1 跳图谱扩展 |
+| `amem_search` | 按关键词检索共享记忆，自动一跳图谱重排，支持按类型过滤、按项目加权与显示关联 |
 | `amem_get` | 按单个或批量 ID（最多 10 条）获取完整记录及双向关联 |
 | `amem_remember` | 写入 `preference` / `lesson` / `decision` / `fact`，自动检测疑似重复并返回近邻 |
 | `amem_update` | 编辑自己创建的活跃记录，或为任意记录补充 `related` 关联 |

@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import {
   buildProviderCommand,
   extractJsonObject,
   invokeConsolidationModel,
+  maybeSpawnAutoConsolidate,
   readAutoConsolidateState,
   readAutoConsolidateWarning,
 } from '../src/core/auto_consolidate.js';
@@ -16,7 +17,7 @@ import { loadConfig, type Config } from '../src/core/config.js';
 import { consolidationDue, consolidationPlan, markConsolidated, OVERVIEW_KNOWLEDGE_TRIGGER } from '../src/core/consolidate.js';
 import { addJournal } from '../src/core/journal.js';
 import { lint } from '../src/core/lint.js';
-import { maintain } from '../src/core/maintain.js';
+import { gitSnapshotVault, maintain } from '../src/core/maintain.js';
 import { validate } from '../src/core/model.js';
 import { get, remember, supersede, update } from '../src/core/records.js';
 import { readReinforce, reinforceIds } from '../src/core/reinforce.js';
@@ -85,12 +86,31 @@ describe('topic_key & scope validation', () => {
     expect(v3.meta.topic_key).toBe('camera05/thresholds');
     const cleared = await update(cfg, v3.meta.id, { topic_key: null });
     expect(cleared.meta.topic_key).toBeUndefined();
+    expect((await get(cfg, v3.meta.id)).meta.topic_key).toBeUndefined();
 
     // journal topic_key also auto-supersedes previous active journal in the same project
     const j1 = await addJournal(cfg, 'P', '阶段 1', '- 做了：第一步', undefined, 'task/camera05');
     const j2 = await addJournal(cfg, 'P', '阶段 2', '- 做了：第二步', undefined, 'task/camera05');
     expect(j2.meta.supersedes).toEqual([j1.meta.id]);
     expect((await get(cfg, j1.meta.id)).meta.status).toBe('superseded');
+
+    // different agents under the same project & topic_key coexist and must not trigger duplicate topic_key lint warnings
+    await remember(cfg, { kind: 'lesson', title: 'Pi 参数', body: 'a', projects: ['P'], agents: ['pi'], topic_key: 'build/flags', force: true });
+    await remember(cfg, { kind: 'lesson', title: 'Claude 参数', body: 'b', projects: ['P'], agents: ['claude'], topic_key: 'build/flags', force: true });
+    expect((await lint(cfg)).filter((i) => i.msg.includes('duplicate active topic_key'))).toEqual([]);
+  });
+
+  it('inherits the earliest deadline for every replacement path unless explicitly cleared', async () => {
+    const cfg = setup();
+    const note = { kind: 'lesson' as const, title: '维护窗口', body: '临时绕过', topic_key: 'maintenance', force: true };
+    await remember(cfg, { ...note, valid_until: '2099-02-01' });
+    const next = await remember(cfg, note);
+    expect(next.meta.valid_until).toBe('2099-02-01');
+    const other = await remember(cfg, { ...note, topic_key: null, valid_until: '2099-01-01' });
+    const merged = await supersede(cfg, [next.meta.id, other.meta.id], note);
+    expect((await get(cfg, merged.meta.id)).meta.valid_until).toBe('2099-01-01');
+    const cleared = await supersede(cfg, [merged.meta.id], { ...note, valid_until: null });
+    expect((await get(cfg, cleared.meta.id)).meta.valid_until).toBeUndefined();
   });
 
   it('rejects live scope=global records carrying projects/platforms/hosts while permitting historical superseded ones', async () => {
@@ -119,6 +139,39 @@ describe('topic_key & scope validation', () => {
 });
 
 describe('maintain & periodic triggers', () => {
+  it('snapshots only the affected Markdown before and after archive, preserving unrelated staged and untracked files', async () => {
+    const cfg = setup({ consolidate: { gitSnapshot: true } });
+    initGitVault(cfg.vault);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: cfg.vault, encoding: 'utf8' }).trim();
+    for (const rel of ['rules/local.md', 'skills/name/SKILL.md', '.obsidian/app.json', '.amv.json']) {
+      const file = path.join(cfg.vault, rel);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, '{}\n', 'utf8');
+    }
+    git('add', '--', 'rules/local.md');
+    const old = await remember(cfg, { kind: 'lesson', title: '失效 记录', body: 'old', valid_until: '2001-01-01' });
+    await remember(cfg, { kind: 'lesson', title: 'unrelated', body: 'other' });
+    const r = await autoConsolidate(cfg);
+    expect(r.maintain.snapshot.committed, r.maintain.snapshot.skippedReason).toBe(true);
+    expect(r.postSnapshot?.committed, r.postSnapshot?.skippedReason).toBe(true);
+    const tree = (rev: string) => git('-c', 'core.quotePath=false', 'ls-tree', '-r', '--name-only', rev);
+    expect(tree('HEAD^')).toBe(old.path);
+    expect(tree('HEAD')).toBe(`_archive/${old.path}`);
+    expect(git('diff', '--cached', '--name-only')).toBe('rules/local.md');
+
+    // failed commit rolls back intent-to-add on untracked records so later snapshots still pick them up
+    const fresh = await remember(cfg, { kind: 'lesson', title: 'retry snapshot', body: 'content', force: true });
+    const hook = path.join(cfg.vault, '.git', 'hooks', 'pre-commit');
+    mkdirSync(path.dirname(hook), { recursive: true });
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const failed = gitSnapshotVault(cfg.vault, 'should rollback', new Set([fresh.path]));
+    expect(failed.committed).toBe(false);
+    expect(git('status', '--porcelain=v1', '--', fresh.path)).toMatch(/^\?\? /);
+    expect(git('diff', '--cached', '--name-only')).toBe('rules/local.md');
+    writeFileSync(hook, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    expect(gitSnapshotVault(cfg.vault, 'retry ok', new Set([fresh.path])).committed).toBe(true);
+  });
+
   it('cold-archives expired records and excess old journals, protects fixed entries, repairs pointers, GCs cache, and snapshots git', async () => {
     const cfg = setup({ consolidate: { keepJournals: 2, journalArchiveDays: 30, expiredArchiveDays: 14, gitSnapshot: true } });
     initGitVault(cfg.vault);
@@ -231,6 +284,129 @@ describe('maintain & periodic triggers', () => {
 });
 
 describe('autoConsolidate with custom model', () => {
+  it('rejects kind promotion, unequal reach and stale writes even for changes without an updated timestamp', async () => {
+    const cfg = setup();
+    const add = async (title: string, projects?: string[], agents?: string[]) =>
+      (await remember(cfg, { kind: 'lesson', title, body: 'same', projects, agents, force: true })).meta.id;
+    const [a, b, p, q, scoped] = [await add('a'), await add('b'), await add('p', ['P']), await add('q', ['Q']), await add('scoped', ['P'], ['pi'])];
+    const pref = await remember(cfg, { kind: 'preference', title: 'Long', body: 'why '.repeat(55) });
+    const merge = (x: string, y: string, kind = 'lesson') => ({ op: 'merge', old_ids: [x, y], kind, title: 'bad', body: 'bad' });
+    const res = await autoConsolidate(cfg, { force: true, invoke: async () => {
+      await update(cfg, b, { related: [p] });
+      await update(cfg, q, { pinned: true });
+      await update(cfg, pref.meta.id, { body: 'human text' }, { byHuman: true });
+      return JSON.stringify({ actions: [merge(a, b, 'preference'), merge(a, p), merge(p, q), merge(p, scoped), merge(a, b),
+        { op: 'link', id: q, related: [a] }, { op: 'shorten_preference', id: pref.meta.id, first_paragraph: 'bad' }] });
+    } });
+    expect(res.applied).toEqual([]);
+    expect(res.skipped.filter((s) => s.reason.includes('kind and reach'))).toHaveLength(4);
+    expect(res.skipped.filter((s) => s.reason.includes('changed'))).toHaveLength(3);
+    expect((await get(cfg, pref.meta.id)).body.trim()).toBe('human text');
+    expect(new Set((await consolidationPlan(cfg)).items.map((i) => i.id))).toEqual(new Set([b, q, pref.meta.id]));
+  });
+
+  it('sends every batch, scopes authority by batch and carries concurrent arrivals across the second boundary', async () => {
+    const cfg = setup();
+    const expected = [];
+    for (let i = 0; i < 27; i++) expected.push((await remember(cfg, { kind: 'lesson', title: `item ${i}`, body: 'batch', force: true })).meta.id);
+    let late = '';
+    const sent: string[][] = [];
+    const result = await autoConsolidate(cfg, { invoke: async ({ user }) => {
+      const { new_items } = JSON.parse(user);
+      sent.push(new_items.map((r: any) => r.id));
+      if (sent.length === 1) late = (await remember(cfg, { kind: 'decision', title: 'late', body: 'new' })).meta.id;
+      return JSON.stringify({ actions: sent.length === 1 ? [] : [{ op: 'link', id: sent[0][12], related: [sent[0][13]] }] });
+    } });
+    expect(sent.map((batch) => batch.length)).toEqual([25, 2]);
+    expect(sent.flat().sort()).toEqual(expected.sort());
+    expect(result.applied).toEqual([]);
+    expect(result.skipped[0].reason).toMatch(/not in plan/);
+    const sameSecond = await remember(cfg, { kind: 'lesson', title: 'tie', body: 'new', created: result.consolidatedAt, force: true });
+    expect(new Set((await consolidationPlan(cfg)).items.map((i) => i.id))).toEqual(new Set([late, sameSecond.meta.id]));
+    expect((await consolidationDue(cfg)).added).toBe(2);
+  });
+
+  it('batches long preferences and cannot replace an overview pinned while the model was running', async () => {
+    const cfg = setup();
+    const card = await remember(cfg, { kind: 'project', title: 'P', body: 'draft', created: '2026-01-01T00:00:00Z' });
+    for (let i = 0; i < OVERVIEW_KNOWLEDGE_TRIGGER; i++) {
+      await remember(cfg, { kind: 'preference', projects: ['P'], title: `pref ${i}`, body: 'text '.repeat(40), force: true });
+    }
+    const covered = new Set<string>();
+    const res = await autoConsolidate(cfg, { invoke: async ({ user }) => {
+      const { long_preferences, stale_overviews } = JSON.parse(user);
+      for (const p of long_preferences) covered.add(p.id);
+      if (!stale_overviews.length) return '{"actions":[]}';
+      await update(cfg, card.meta.id, { body: 'pinned by owner', pinned: true });
+      return JSON.stringify({ actions: [{ op: 'update_overview', project: 'P', overview: 'stale text' }] });
+    } });
+    expect(covered.size).toBe(OVERVIEW_KNOWLEDGE_TRIGGER);
+    expect(res.applied).toEqual([]);
+    expect(res.skipped[0].reason).toContain('changed');
+    expect((await get(cfg, card.meta.id)).body.trim()).toBe('pinned by owner');
+  });
+
+  it('applies same-run multi-link chains without self-conflict, preserves low confidence, and skips unactionable batches', async () => {
+    const cfg = setup();
+    const a = await remember(cfg, { kind: 'lesson', title: 'alpha one', body: 'alpha body', confidence: 'unverified', force: true });
+    const b = await remember(cfg, { kind: 'lesson', title: 'alpha two', body: 'alpha body two', force: true });
+    const c = await remember(cfg, { kind: 'lesson', title: 'alpha three', body: 'alpha body three', force: true });
+    const p = await remember(cfg, { kind: 'preference', title: 'inferred pref', body: 'rule '.repeat(45), confidence: 'inferred', force: true });
+    const res = await autoConsolidate(cfg, {
+      force: true,
+      gitSnapshot: false,
+      invoke: async () => JSON.stringify({
+        actions: [
+          { op: 'link', id: a.meta.id, related: [b.meta.id] },
+          { op: 'link', id: a.meta.id, related: [c.meta.id] },
+          { op: 'link', id: b.meta.id, related: [a.meta.id] },
+          { op: 'link', id: c.meta.id, related: [a.meta.id] },
+          { op: 'shorten_preference', id: p.meta.id, first_paragraph: 'short inferred rule' },
+        ],
+      }),
+    });
+    expect(res.skipped).toEqual([]);
+    expect(res.applied.map((x) => x.op)).toEqual(['link', 'link', 'link', 'shorten_preference']);
+    expect((await get(cfg, a.meta.id)).meta.related).toHaveLength(2);
+    expect((await get(cfg, b.meta.id)).meta.related).toHaveLength(1);
+    expect((await get(cfg, c.meta.id)).meta.related).toHaveLength(1);
+    const shortId = res.applied.find((x) => x.op === 'shorten_preference')!.resultId!;
+    expect((await get(cfg, shortId)).meta.confidence).toBe('inferred');
+
+    // merge preserves unverified confidence; fixed-only batch invokes no model
+    const mergeCfg = setup();
+    const u1 = await remember(mergeCfg, { kind: 'lesson', title: 'unverified one', body: 'shared body', confidence: 'unverified', force: true });
+    const u2 = await remember(mergeCfg, { kind: 'lesson', title: 'unverified two', body: 'shared body', force: true });
+    const mRes = await autoConsolidate(mergeCfg, {
+      force: true,
+      gitSnapshot: false,
+      invoke: async () => JSON.stringify({
+        actions: [{ op: 'merge', old_ids: [u1.meta.id, u2.meta.id], kind: 'lesson', title: 'merged', body: 'merged body' }],
+      }),
+    });
+    expect((await get(mergeCfg, mRes.applied[0].resultId!)).meta.confidence).toBe('unverified');
+
+    const fixedCfg = setup();
+    await remember(fixedCfg, { kind: 'lesson', title: 'fixed one', body: 'same words', pinned: true, force: true });
+    await remember(fixedCfg, { kind: 'lesson', title: 'fixed two', body: 'same words', pinned: true, force: true });
+    let calls = 0;
+    const fixedRes = await autoConsolidate(fixedCfg, { force: true, gitSnapshot: false, invoke: async () => { calls++; return '{"actions":[]}'; } });
+    expect(calls).toBe(0);
+    expect(fixedRes.status).toBe('maintained_only');
+  });
+
+  it('splits by character budget without marking anything done when a later model batch fails', async () => {
+    const cfg = setup();
+    for (let i = 0; i < 12; i++) await remember(cfg, { kind: 'lesson', title: `big ${i}`, body: 'z'.repeat(7200), force: true });
+    let calls = 0;
+    await expect(autoConsolidate(cfg, { force: true, invoke: async ({ user }) => {
+      expect(user.length).toBeLessThanOrEqual(80_000);
+      const ids = JSON.parse(user).new_items.map((r: any) => r.id);
+      return ++calls === 1 ? JSON.stringify({ actions: [{ op: 'merge', old_ids: ids.slice(0, 2), title: 'merge', body: 'text' }] }) : 'broken';
+    } })).rejects.toThrow(/valid JSON/);
+    expect(await consolidationDue(cfg)).toMatchObject({ added: 12, since: null });
+  });
+
   it('passes full untruncated bodies, preserves preference tail paragraphs, blocks archive/out-of-plan/pinned-card edits, and updates eligible overviews', async () => {
     const cfg = setup({ consolidate: { provider: 'pi', model: 'custom/fast-model', gitSnapshot: true } });
     initGitVault(cfg.vault);
@@ -307,6 +483,8 @@ describe('autoConsolidate with custom model', () => {
     expect(capturedUserPrompt).not.toContain('EXPIRED_TITLE_DO_NOT_LEAK');
 
     expect(res.status).toBe('ok');
+    expect(res.preSnapshot?.committed, res.preSnapshot?.skippedReason).toBe(true);
+    expect(res.postSnapshot?.committed, res.postSnapshot?.skippedReason).toBe(true);
     expect(res.applied.map((a) => a.op)).toEqual(['merge', 'shorten_preference', 'update_overview']);
     expect(res.skipped.some((s) => s.op === 'archive' && s.target === unrelatedOld.meta.id && /unsupported/.test(s.reason))).toBe(true);
     expect(res.skipped.some((s) => s.op === 'merge' && s.target.includes(unrelatedOld.meta.id) && /not in eligible/.test(s.reason))).toBe(true);
@@ -333,6 +511,17 @@ describe('autoConsolidate with custom model', () => {
     const b = await brief(cfg, { agent: 'agy', cwd, env: {}, afterCompact: true });
     expect(b.text).not.toContain('记忆待整合');
     expect(b.text).toContain('刚完成上下文压缩');
+  });
+
+  it('atomically claims one background launch and respects suppression and cooldown', async () => {
+    const cfg = setup({ consolidate: { provider: 'pi' } });
+    const entry = path.join(cfg.vault, 'noop.cjs');
+    writeFileSync(entry, 'process.exit(0);', 'utf8');
+    const due = { ...await consolidationDue(cfg), due: true };
+    expect(await maybeSpawnAutoConsolidate(cfg, entry, due, { AMEM_SKIP_AUTO_CONSOLIDATE: '1' })).toBe(false);
+    const launch = () => maybeSpawnAutoConsolidate(cfg, entry, due, { ...process.env, AMEM_SKIP_AUTO_CONSOLIDATE: '0' });
+    expect((await Promise.all([launch(), launch(), launch()])).filter(Boolean)).toHaveLength(1);
+    expect(await launch()).toBe(false);
   });
 
   it('disables MCP/extensions on headless CLI runners and handles child stdin EPIPE cleanly', async () => {

@@ -97,11 +97,11 @@ export async function doctor(
 
     const st = await getStats(cfg, 7);
     const byAgent = Object.entries(st.createdByAgent).sort((a, b) => b[1] - a[1]).map(([a, c]) => `${a}:${c}`).join(', ');
-    const recall = st.recallRate === null ? 'no searches yet' : `recall ${st.recallRate}% (${st.found}/${st.searches})`;
+    const nonEmpty = st.nonEmptyRate === null ? 'no searches yet' : `nonempty ${st.nonEmptyRate}% (${st.found}/${st.searches})`;
     checks.push({
       name: 'stats',
       status: 'ok',
-      detail: `7d: ${st.totalCreated} created${byAgent ? ` (${byAgent})` : ''}, ${recall}, active ${st.active}`,
+      detail: `7d: ${st.totalCreated} created${byAgent ? ` (${byAgent})` : ''}, ${nonEmpty}, active ${st.active}`,
     });
 
     const autoOn = isAutoConsolidateEnabled(cfg, env);

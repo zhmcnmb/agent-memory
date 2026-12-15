@@ -51,6 +51,26 @@ describe('search', () => {
     expect((await search(cfg, { text: '改参' })).length).toBe(1);
   });
 
+  it('does not confuse extensions with filenames or overlapping bigrams with distinct clues', async () => {
+    const cfg = setup();
+    await remember(cfg, { kind: 'lesson', title: '状态通知', body: '执行 launcher.js 出现报错。' });
+    await remember(cfg, { kind: 'lesson', title: '工具报错', body: 'helper.cmd 修复 agy 报错。' });
+    expect(await search(cfg, { text: '状态栏 agy-powerline statusline.js' })).toEqual([]);
+    expect(await search(cfg, { text: 'agy statusline 报错 powerline statusline.cmd' })).toEqual([]);
+    expect((await search(cfg, { text: 'helper.cmd 工具报错' }))[0].title).toBe('工具报错');
+    await remember(cfg, { kind: 'lesson', title: '异常检测模型', body: '异常检测与判断' });
+    const r = await remember(cfg, { kind: 'lesson', title: '空盘无料', body: '异常对比' });
+    expect((await search(cfg, { text: '无料 有无料 判断 NG 异常检测 对比' }))[0].id).toBe(r.meta.id);
+    // multi-dot filenames in path-qualified docs, dotted code symbols, and repeated-clause core terms still match
+    const multiDot = await remember(cfg, { kind: 'lesson', title: 'WPF 界面异常', body: 'Views/MainWindow.xaml.cs 绑定报错。' });
+    const cuda = await remember(cfg, { kind: 'lesson', title: 'CUDA 显存 OOM 排查', body: '推理时显存不足导致 OOM。' });
+    const solo = await remember(cfg, { kind: 'lesson', title: '空盘无料策略', body: '工位空盘无料直接放行。' });
+    expect((await search(cfg, { text: 'MainWindow.xaml.cs 报错' }))[0].id).toBe(multiDot.meta.id);
+    expect(await search(cfg, { text: 'OtherWindow.xaml.cs 报错' })).toEqual([]);
+    expect((await search(cfg, { text: 'torch.cuda OOM' }))[0].id).toBe(cuda.meta.id);
+    expect((await search(cfg, { text: '无料 有无料 判断 NG 未知词' })).map((h) => h.id)).toContain(solo.meta.id);
+  });
+
   it('flags near-duplicates on write unless forced, catches exact titles, and keeps Camera05/08 distinct', async () => {
     const cfg = setup();
     await remember(cfg, { kind: 'lesson', title: 'Windows 下 qmd 要绕过 npm shim', body: '用 node 直接运行 qmd.js。' });

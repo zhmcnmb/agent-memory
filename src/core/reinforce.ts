@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { withLock } from './lock.js';
 import { today } from './model.js';
 import { atomicWrite, parseJson } from './vault.js';
 
@@ -43,6 +44,14 @@ export async function readReinforce(cacheDir: string): Promise<ReinforceMap> {
   return {};
 }
 
+// Vault writes also update this cache, so use a distinct lock shared with readers and maintenance GC.
+export async function editReinforce(cacheDir: string, edit: (cur: ReinforceMap) => boolean): Promise<void> {
+  await withLock(cacheDir, async () => {
+    const cur = await readReinforce(cacheDir);
+    if (edit(cur)) await atomicWrite(reinforcePath(cacheDir), JSON.stringify(cur));
+  }, { name: 'reinforce' }).catch(() => {});
+}
+
 function addDays(existing: string[], more: string[]): string[] {
   const set = new Set(existing.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)));
   for (const d of more) if (/^\d{4}-\d{2}-\d{2}$/.test(d)) set.add(d);
@@ -62,9 +71,7 @@ export async function reinforceIds(
 ): Promise<void> {
   const uniq = [...new Set(ids.filter(Boolean))];
   if (!uniq.length) return;
-  try {
-    const file = reinforcePath(cacheDir);
-    const cur = await readReinforce(cacheDir);
+  await editReinforce(cacheDir, (cur) => {
     const day = today(tz, new Date(nowMs));
     let dirty = false;
     for (const id of uniq) {
@@ -78,10 +85,8 @@ export async function reinforceIds(
       };
       dirty = true;
     }
-    if (dirty) await atomicWrite(file, JSON.stringify(cur));
-  } catch {
-    // fail-open
-  }
+    return dirty;
+  });
 }
 
 /**
@@ -96,9 +101,7 @@ export async function passOnReinforce(
   nowMs = Date.now(),
 ): Promise<void> {
   if (!intoId || !fromIds.length) return;
-  try {
-    const file = reinforcePath(cacheDir);
-    const cur = await readReinforce(cacheDir);
+  await editReinforce(cacheDir, (cur) => {
     const day = today(tz, new Date(nowMs));
     const base = cur[intoId];
     let days = addDays(base?.days ?? [], [day]);
@@ -123,10 +126,8 @@ export async function passOnReinforce(
       uses,
       ...(prior > 0 ? { prior, priorAt } : {}),
     };
-    await atomicWrite(file, JSON.stringify(cur));
-  } catch {
-    // fail-open
-  }
+    return true;
+  });
 }
 
 function decayWeight(atMs: number, nowMs: number): number {

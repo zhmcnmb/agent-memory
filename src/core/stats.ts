@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Config } from './config.js';
+import { withLock } from './lock.js';
 import { today, type MemRecord } from './model.js';
 import { atomicWrite, parseJson, scanAll } from './vault.js';
 
@@ -37,7 +38,7 @@ export interface StatsReport {
   searches: number;
   found: number;
   recalled: number;
-  recallRate: number | null;
+  nonEmptyRate: number | null;
   days: (DayStats & { day: string; recorded: boolean; backfilled?: boolean })[];
 }
 
@@ -84,7 +85,7 @@ export async function recordStat(cacheDir: string, delta: DayStats, tz?: string,
     delta.found ||
     delta.recalled;
   if (!hasAny) return;
-  try {
+  await withLock(cacheDir, async () => {
     const s = await readStatsFile(cacheDir);
     if (!s) return;
     const day = today(tz, new Date(nowMs));
@@ -94,9 +95,7 @@ export async function recordStat(cacheDir: string, delta: DayStats, tz?: string,
     const cutoff = today(tz, new Date(nowMs - KEEP_DAYS * 86_400_000));
     for (const k of Object.keys(s.days)) if (k < cutoff) delete s.days[k];
     await atomicWrite(statsPath(cacheDir), JSON.stringify(s));
-  } catch {
-    // fail-open
-  }
+  }, { name: 'stats' }).catch(() => {});
 }
 
 /** Aggregate daily stats for the last `windowDays` (1..400), backfilling `created` from vault files before `since`. */
@@ -159,7 +158,7 @@ export async function getStats(
     searches,
     found,
     recalled,
-    recallRate: searches > 0 ? Math.round((found / searches) * 1000) / 10 : null,
+    nonEmptyRate: searches > 0 ? Math.round((found / searches) * 1000) / 10 : null,
     days,
   };
 }
@@ -169,11 +168,11 @@ export function renderStats(rep: StatsReport): string {
     .sort((a, b) => b[1] - a[1])
     .map(([a, c]) => `${a}:${c}`)
     .join(', ');
-  const recall = rep.recallRate === null ? 'no searches yet' : `${rep.recallRate}% (${rep.found}/${rep.searches}, ${rep.recalled} hits)`;
+  const nonEmpty = rep.nonEmptyRate === null ? 'no searches yet' : `${rep.nonEmptyRate}% (${rep.found}/${rep.searches}, ${rep.recalled} hits)`;
   const head = [
     `amem stats (${rep.windowDays}d | active ${rep.active}${rep.since ? ` | recorded since ${rep.since}` : ''})`,
     `  created : ${rep.totalCreated}${agents ? ` (${agents})` : ''}`,
-    `  recall  : ${recall}`,
+    `  nonempty: ${nonEmpty}`,
     `  updated : ${rep.updated} | cleaned: ${rep.cleaned}`,
   ];
   const rows = rep.days

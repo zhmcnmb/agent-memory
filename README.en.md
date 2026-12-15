@@ -86,7 +86,7 @@ amem supersede <OLD_ID> --title "Updated conclusion" --body "Revised rule"
 amem consolidate
 amem consolidate --done
 
-# View local activity counts (created by agent, search recall rate, updates, cleanups)
+# View local activity counts (created by agent, nonempty searches, updates, cleanups)
 amem stats --days 7
 
 # Read-only vault health check
@@ -97,6 +97,21 @@ amem sync --dry-run
 ```
 
 > Pass `--body -` to read multi-line content from stdin. Every command supports `--json` and `--lang zh|en`.
+
+## Graph retrieval and evaluation
+
+Obsidian need not be running. `amem` reads `related` and prose `[[wikilinks]]` in both directions. Normal search reranks BM25 candidates using one hop from strong hits. A weak match can re-enter only with a whole query term in its title and a direct link. `--expand` / `expand: true` only displays extra linked titles. Independent workers, historical searches and internal similarity checks do not use graph boosts.
+
+- Live edges and backlinks follow `superseded_by`; `get` by an old ID still reads its history. `projects` connects project cards to members, including journals, at read time. Membership does not imply similarity or modify the Markdown.
+- Within pin and scope tiers the brief considers recent journal links, visible neighbors, read frequency and recency, prioritizing distinct linked topics and tags. Opening a record reinforces it; merely appearing in search does not.
+- `stats` reports `nonEmptyRate`, not recall. Run `node scripts/eval-search.mjs <queries.json>` with and without `--no-graph` to compare with lexical retrieval. Replace the example IDs in `test/fixtures/eval-sample.json` with your own. Recall averages the fraction of expected IDs found per positive query; `expected_ids: []` tests abstention separately. Forbidden IDs are checked across the top eight.
+
+## Unattended consolidation and write boundaries
+
+- When enabled and due, normal Pi sessions and CLI `brief --hook` share a per-host six-hour launch cooldown. Independent sessions never launch it. `amem maintain --dry-run` previews deterministic maintenance only; `amem consolidate --auto --dry-run` may still call the configured model.
+- Batches respect count and character limits. Bodies over 8,000 characters are excluded, not truncated. Each response can act only on its own candidates. Automatic merges require identical kinds and reach; lessons cannot become preferences. Semantic writes wait for all batches to parse, then recheck record versions under the write lock. Concurrent additions and edits remain pending, including timestamp ties.
+- Local Git snapshots only cover targeted Markdown paths, excluding rules, skills, configuration and already staged changes. Stats and reinforcement have separate per-host locks, not distributed locks.
+- `supersede` and same-`topic_key` replacements inherit the earliest expiry unless explicitly cleared with `valid_until: null` (CLI `--valid-until none`). Private journals are omitted from listings. MCP and ordinary CLI `get` return only ID, title and privacy flag for private records.
 
 ## Host Integration
 
@@ -115,7 +130,7 @@ Hosts with a session-start hook (`claude`, `codex`, `agy`, `pi`) automatically h
 | Tool | Description |
 |---|---|
 | `amem_brief` | Return session-start context for a working directory |
-| `amem_search` | Query shared memory with kind filters, project weighting and 1-hop graph expansion |
+| `amem_search` | Search with automatic one-hop graph reranking, kind filters, project weighting and optional linked titles |
 | `amem_get` | Fetch full record(s) (up to 10 IDs) with bidirectional links |
 | `amem_remember` | Write a `preference`, `lesson`, `decision`, or `fact` with duplicate detection and neighbors |
 | `amem_update` | Edit your own active record, or append `related` links to any record |

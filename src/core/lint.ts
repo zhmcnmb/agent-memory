@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { Config } from './config.js';
 import { buildGraph, wikilinks } from './links.js';
 import { isExpired, isStale, today, tzSuffix, validate, type Meta, type MemRecord } from './model.js';
+import { reachKey } from './records.js';
 import { listFiles, parse, parseJson } from './vault.js';
 
 /** Read-only health check of the vault: broken files, chains and links that brief and search silently skip. */
@@ -48,9 +49,8 @@ export async function lint(cfg: Pick<Config, 'vault' | 'timezone'>): Promise<Iss
     byId.set(m.id, r);
     for (const p of validate(m)) add('error', r.path, p);
     if (m.status === 'active' && m.topic_key) {
-      const scopePart = m.scope === 'project' ? (m.projects ?? []).slice().sort().join(',') : m.scope === 'platform' ? (m.platforms ?? []).slice().sort().join(',') : m.scope === 'host' ? (m.hosts ?? []).slice().sort().join(',') : '';
       const chain = m.kind === 'journal' || m.kind === 'project' ? m.kind : 'knowledge';
-      const tk = `${chain}|${m.scope}|${scopePart}|${m.topic_key.toLowerCase()}`;
+      const tk = `${chain}\x1f${reachKey(m)}\x1f${m.topic_key.toLowerCase()}`;
       if (activeTopics.has(tk)) add('warn', r.path, `duplicate active topic_key ${m.topic_key} (also ${activeTopics.get(tk)})`);
       else activeTopics.set(tk, r.path);
     }

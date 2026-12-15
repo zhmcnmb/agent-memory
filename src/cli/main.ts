@@ -9,7 +9,7 @@ import { autoConsolidate, maybeSpawnAutoConsolidate } from '../core/auto_consoli
 import { doctor, renderDoctor } from '../core/doctor.js';
 import { addJournal, importJournal, journalEntries, renderJournal } from '../core/journal.js';
 import { maintain } from '../core/maintain.js';
-import { KINDS, recordInScope, ulid, type Kind, type MemRecord } from '../core/model.js';
+import { KINDS, recordInScope, today, ulid, type Kind, type MemRecord } from '../core/model.js';
 import { BACKGROUND_KINDS, backgroundKinds, backgroundView, independentAt } from '../core/independent.js';
 import { resolveCanonicalProject, resolveProject } from '../core/project.js';
 import { consolidationPlan, markConsolidated } from '../core/consolidate.js';
@@ -38,7 +38,7 @@ Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME] [
            [--evidence E]... [--tag T]... [--pinned] [--private] [--supersedes ID]... [--related ID]... [--valid-until D] [--human] [--force]
            project cards: [--alias A]... [--path HOST=DIR]... [--git-remote URL]
   search QUERY [--kind K]... [--project P] [--all] [--expand] [-n|--limit N]
-  get ID
+  get ID [--human]                                private records: title only unless explicitly read by a human
   update ID [--title T] [--body TEXT|-] [--tag T]... [--confidence C] [--pinned] [--topic-key KEY] ... [--human]
   supersede OLD_ID --title T [--body TEXT|-] [...remember options]
   approve ID          (humans only: proposed -> active)
@@ -55,7 +55,7 @@ Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME] [
   sync [--dry-run] [--prefer vault|target]           copy vault rules/ and skills/ to agents' native files (two-way; runs in brief --hook)
   consolidate [--done] [--auto] [--provider P] [--model M] [--dry-run] [--force] [--no-git] [--quiet]
                                                     inspect consolidation plan, --done marks finished, --auto runs maintain + custom model silently
-  stats [--days N]                                  local activity counts (created by agent, recall rate, updates, cleanups)
+  stats [--days N]                                  local activity counts (created by agent, nonempty searches, updates, cleanups)
 
 Body: --body - reads stdin. Kinds: ${KINDS.join(', ')}.`;
 
@@ -157,8 +157,8 @@ function rememberInput(v: Values, body: string): RememberInput {
     applies_to: v['applies-to'],
     reuse_rule: v['reuse-rule'],
     verified_at: v['verified-at'],
-    valid_until: v['valid-until'],
-    topic_key: v['topic-key'],
+    valid_until: v['valid-until'] === '' || v['valid-until'] === 'none' ? null : v['valid-until'],
+    topic_key: v['topic-key'] === '' || v['topic-key'] === 'none' ? null : v['topic-key'],
     related: v.related,
     evidence: v.evidence,
     tags: v.tag,
@@ -251,10 +251,9 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
       const limit = posInt(v.limit ?? v.n, '-n/--limit', 10);
       const all = await scanAll(cfg, { readOnlyCache: independent });
       const projectId = v.project?.[0] ?? (await resolveProject(cfg, v.cwd ?? process.cwd(), process.env, all)).projectId;
-      const hits = await search(cfg, { text: need(sub, 'QUERY'), kinds: independent ? backgroundKinds(v.kind) : (v.kind as Kind[] | undefined), projectId, all: v.all && !independent, limit, expand: v.expand && !independent }, all);
+      const hits = await search(cfg, { text: need(sub, 'QUERY'), kinds: independent ? backgroundKinds(v.kind) : (v.kind as Kind[] | undefined), projectId, all: v.all && !independent, limit, graph: !independent, expand: v.expand && !independent }, all);
       if (!independent) {
         await recordStat(cfg.cache, { searches: 1, ...(hits.length > 0 && { found: 1, recalled: hits.length }) }, cfg.timezone);
-        if (hits.length) await reinforceIds(cfg.cache, hits.slice(0, 3).map((h) => h.id), cfg.timezone);
       }
       return {
         out: hits,
@@ -268,6 +267,7 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
       const id = need(sub, 'ID');
       if (independent) {
         const raw = await get(cfg, id);
+        if (raw.meta.private) throw new AmemError('forbidden', `${id} is private`);
         let isBg: ((target: string) => boolean) | undefined;
         if (raw.body.includes('[[')) {
           const g = buildGraph(await scanAll(cfg, { readOnlyCache: true }));
@@ -279,8 +279,9 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
         const r = backgroundView(raw, isBg);
         return { out: r, text: show(r) };
       }
-      const g = buildGraph(await scanAll(cfg));
+      const g = buildGraph(await scanAll(cfg), today(cfg.timezone));
       const r = g.get(id) ?? (await get(cfg, id));
+      if (r.meta.private && !v.human) return { out: { meta: { id, title: r.meta.title, private: true } }, text: `${id} [private] ${r.meta.title}` };
       await reinforceIds(cfg.cache, [r.meta.id], cfg.timezone);
       const links = g.links(r);
       const lines = Object.entries(links).flatMap(([k, es]) => (es as Edge[]).map((e) => `${k}: ${e.id} [${e.kind}/${e.status}] ${e.title}`));
