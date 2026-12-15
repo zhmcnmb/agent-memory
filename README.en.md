@@ -8,9 +8,9 @@ A cross-agent long-term memory layer built on a plain Markdown (Obsidian) vault.
 
 ## Key Features
 
-- **Plain-Text Source of Truth**: Every record is a Markdown file with YAML frontmatter, natively browsable in Obsidian with `[[wikilink]]` graph links. Records remain addressable by frontmatter `id` even if hand-renamed in Obsidian.
-- **Session-Start Injection (`brief`)**: Auto-detects the active project from `cwd` (via env, project card paths, git remote, or directory name/alias), injects active preferences, recent journals, and a memory index within per-host character budgets, supports `lang: "zh" | "en"`, and fails open (exit code 0) in hooks.
-- **Built-In CJK + English BM25 Search**: CJK unigram + bigram tokenization paired with ASCII word tokens, project boosting, expiry/staleness flags, 1-hop graph expansion, and write-time duplicate warnings.
+- **Plain-Text Source of Truth**: Every record is a Markdown file with YAML frontmatter, natively browsable in Obsidian with `[[wikilink]]` graph links. A local `(size, mtimeNs, ino)` incremental cache (`scan-cache.json`) accelerates reads and rebuilds automatically if removed or corrupted. Records remain addressable by frontmatter `id` even if hand-renamed in Obsidian.
+- **Session-Start Injection (`brief`)**: Auto-detects the active project from `cwd` (env, project card paths, git remote incl. worktrees/submodules, directory name/alias, or `session_id` stickiness), injects deduplicated active preferences, concise `project.md` overview, capped recent journals, and a memory index (ordered by `pinned`, scope, 30-day half-life reinforcement strength carried across supersedes, and recency) with greedy budget refill and exact char count, supporting `lang: "zh" | "en"` and fail-open hooks.
+- **Built-In CJK + English BM25 Search**: CJK unigram + bigram tokenization paired with compound ASCII identifier splitting (`.`, `_`, `-`, `/`, camelCase, alpha/digit), multi-clause noise gating, query-side project/alias boosting, polarity/number/opposite duplicate guards with conflict neighbor hints, expiry/staleness flags, 1-hop graph expansion, and write-time duplicate warnings.
 - **Safety & Trust Boundaries**:
   - Blocks writes containing high-confidence secrets (API keys, tokens, private keys, DB passwords) and redacts secrets on import and injection.
   - Validates `realpath` on every vault write to block directory traversal and symlink escapes.
@@ -86,6 +86,9 @@ amem supersede <OLD_ID> --title "Updated conclusion" --body "Revised rule"
 amem consolidate
 amem consolidate --done
 
+# View local activity counts (created by agent, search recall rate, updates, cleanups)
+amem stats --days 7
+
 # Read-only vault health check
 amem lint
 
@@ -112,20 +115,27 @@ Hosts with a session-start hook (`claude`, `codex`, `agy`, `pi`) automatically h
 | Tool | Description |
 |---|---|
 | `amem_brief` | Return session-start context for a working directory |
-| `amem_search` | Query shared memory with kind/project filters and 1-hop graph expansion |
+| `amem_search` | Query shared memory with kind filters, project weighting and 1-hop graph expansion |
 | `amem_get` | Fetch full record(s) (up to 10 IDs) with bidirectional links |
 | `amem_remember` | Write a `preference`, `lesson`, `decision`, or `fact` with duplicate detection and neighbors |
 | `amem_update` | Edit your own active record, or append `related` links to any record |
-| `amem_supersede` | Replace one or more outdated/duplicate records with a new record |
-| `amem_consolidate` | Return consolidation candidates (new records, long preferences, expired, stale facts); pass `done: true` when finished |
-| `amem_journal_add` | Append a project journal entry (≤5 lines) |
-| `amem_journal_show` | Show project journal entries, optionally centered around a date or journal ID |
+| `amem_supersede` | Replace one or more outdated/duplicate records (supports cross-kind merges via `kind`, plus `force`) with a new record |
+| `amem_consolidate` | Return consolidation candidates (new records with cross-kind neighbors, long preferences, expired, stale facts, journal pileup, promotion candidates); pass `done: true` when finished |
+| `amem_journal_add` | Append a project journal entry (`project` required, the id from the brief header; ≤5 lines; follow-up progress on the same task passes `supersedes`) |
+| `amem_journal_show` | Show project journal entries (latest across projects without `project`), optionally centered around a date or journal ID |
+
+### Session-start / PreCompact hooks
+
+- **Brief**: `amem brief --format <claude|codex|agy|pi> --hook` (reads `cwd` or `workspacePaths[0]` from stdin); subagents add `--subagent` for a read-only header and no rules sync
+- The MCP server's cwd is not the agent's workspace, so MCP tools never infer the project from it: callers pass `project`
+- **Independent mode**: when the working directory or a parent holds `.amem-independent`, or `AMEM_INDEPENDENT=1` is set, the brief injects preferences only; search returns facts, decisions and preferences only; journals, lessons and project overviews are unreadable; writes are refused. CLI checks both `process.cwd()` and `--cwd` (preventing `--cwd` bypass) and blocks `init`; Pi and MCP honor `AMEM_INDEPENDENT=1` (unhooked MCP hosts retain an independent-only `amem_brief`)
+- **Before compaction**: `amem nudge --agent <name> --hook` adds a to-do to the summary when that agent wrote nothing in the last 4 hours (matching the project, its platforms, host, or global scope)
 
 ## Vault Layout
 
 ```text
 <vault>/
-├── .amv.json                  # Vault metadata (amv version, vault_id, consolidated_at, skills_dir)
+├── .amv.json                  # Vault metadata (amv version, vault_id, timezone, consolidated_at, skills_dir); timezone is the IANA zone every timestamp uses
 ├── preferences/               # User preferences (pref_*)
 ├── lessons/                   # Reusable lessons (les_*)
 ├── decisions/                 # Architectural/process decisions (dec_*)

@@ -70,4 +70,15 @@ describe('sync', () => {
     expect(r.written).toEqual([nativeSkill]);
     expect(readFileSync(nativeSkill, 'utf8')).toBe('\uFEFF---\r\nname: demo\r\n---\r\nv2\r\n');
   });
+
+  it('refuses to adopt whitespace-only/BOM-only target files and tolerates UTF-8 BOM in .amv.json', async () => {
+    const { cfg, vault, target } = setup();
+    writeFileSync(`${vault}/.amv.json`, '\uFEFF' + readFileSync(`${vault}/.amv.json`, 'utf8'));
+    await syncAll(cfg);
+    writeFileSync(target, '\uFEFF   \r\n\t\r\n');
+    const r = await syncAll(cfg);
+    expect(r.adopted).toEqual([]);
+    expect(r.conflicts).toHaveLength(1);
+    expect(readFileSync(`${vault}/rules/agents.md`, 'utf8')).toContain('# 规则');
+  });
 });

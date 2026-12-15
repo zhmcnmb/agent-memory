@@ -46,6 +46,13 @@ describe('graph, expiry, lint', () => {
     const j: string[] = [];
     for (const t of ['一', '二', '三', '四', '五', '六']) j.push((await callTool(cfg, 'amem_journal_add', { project: 'demo-app', title: `第${t}条`, body: 'x' }) as any).id);
     const around = (await callTool(cfg, 'amem_journal_show', { project: 'demo-app', around: j[0], limit: 3 })) as string;
+    // independent mode: background kinds only, no earlier conclusions, no writes
+    const ind = { independent: true };
+    await expect(callTool(cfg, 'amem_journal_add', { project: 'demo-app', title: 'x', body: 'y' }, ind)).rejects.toThrow(/independent mode/);
+    await expect(callTool(cfg, 'amem_journal_show', { project: 'demo-app' }, ind)).rejects.toThrow(/independent mode/);
+    expect(((await callTool(cfg, 'amem_get', { id: j[0] }, ind)) as any).error).toMatch(/not readable/);
+    const bg = (await callTool(cfg, 'amem_search', { query: '第一条', kinds: ['journal', 'fact'] }, ind)) as any;
+    expect(typeof bg === 'string' || bg.every((h: any) => h.kind === 'fact')).toBe(true);
     expect(around).toContain('第一条');
     expect(around).not.toContain('第六条');
   });
@@ -80,6 +87,19 @@ describe('graph, expiry, lint', () => {
       expect.objectContaining({ level: 'error', path: '.amv.json' }),
       expect.objectContaining({ level: 'error', path: 'rules/bad.md' }),
       expect.objectContaining({ level: 'warn', path: 'skills/demo/SKILL (1).md' }),
+    ]));
+
+    // lint reports stranded journals and mislocated project cards, and handles BOM .amv.json
+    writeFileSync(path.join(cfg.vault, '.amv.json'), '\uFEFF{"amv":1}\n');
+    mkdirSync(path.join(cfg.vault, 'projects', 'WrongProj', 'journal'), { recursive: true });
+    writeFileSync(
+      path.join(cfg.vault, 'projects', 'WrongProj', 'journal', '20261215-h-12345678-x.md'),
+      '---\namv: 1\nid: jnl_01M9HYSNPHABF18HSGZR9Y7X28\nkind: journal\ntitle: 错位日志\nstatus: active\nscope: project\nprojects: [ RightProj ]\nsource: { agent: codex, host: h }\ncreated: 2026-12-15T10:00:00+08:00\n---\n- 做了：x\n',
+    );
+    const stranded = await lint(cfg);
+    expect(stranded.filter((i) => i.path === '.amv.json')).toEqual([]);
+    expect(stranded).toEqual(expect.arrayContaining([
+      expect.objectContaining({ level: 'error', msg: expect.stringMatching(/sits outside projects\/RightProj\/journal\//) }),
     ]));
   });
 });

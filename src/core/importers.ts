@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Config } from './config.js';
-import { tzSuffix, type Kind, type MemRecord } from './model.js';
+import { today, type Kind, type MemRecord, noonOn } from './model.js';
 import { redact } from './redact.js';
 import { findDuplicates, remember } from './records.js';
 import { normalize as normalizeNl, parse, scanAll } from './vault.js';
@@ -14,12 +14,11 @@ import { normalize as normalizeNl, parse, scanAll } from './vault.js';
  */
 export interface Item {
   kind: Kind; title: string; body: string; source: string; verified_at?: string; tags?: string[];
-  projects?: string[]; evidence?: string[]; applies_to?: string; reuse_rule?: string; created?: string;
+  projects?: string[]; evidence?: string[]; applies_to?: string; reuse_rule?: string; /** YYYY-MM-DD; stored as noon in the vault zone */ created?: string;
 }
 export interface ImportReport { imported: number; skipped: number; items: { title: string; kind: Kind; id?: string; similar?: string[] }[] }
 
 const hashOf = (s: string) => createHash('sha256').update(s.trim()).digest('hex').slice(0, 16);
-const today = () => new Date().toISOString().slice(0, 10);
 
 /** First clause of a long bullet, for a title. */
 export function clause(s: string, max = 60): string {
@@ -53,13 +52,13 @@ export async function importItems(cfg: Config, items: Item[], { dryRun = false, 
       body,
       status,
       confidence: it.kind === 'lesson' || it.kind === 'fact' ? 'inferred' : undefined,
-      verified_at: it.kind === 'fact' ? (it.verified_at ?? today()) : undefined,
+      verified_at: it.kind === 'fact' ? (it.verified_at ?? today(cfg.timezone)) : undefined,
       tags: it.tags,
       ...(it.projects?.length && { scope: 'project' as const, projects: it.projects }),
       evidence: it.evidence,
       applies_to: it.applies_to,
       reuse_rule: it.reuse_rule,
-      created: it.created,
+      created: it.created && noonOn(it.created, cfg.timezone),
       extra: { import: { source: it.source, hash, ...(similar.length && { similar }) } },
     });
     seen.add(hash);
@@ -173,7 +172,7 @@ export function codexMemoryItems(text: string, projectMatchers: ProjectMatcher[]
       evidence: rollouts,
       applies_to: field('applies_to')?.replace(/; ?reuse_rule=.+$/, ''),
       reuse_rule: reuse,
-      created: dates.length ? `${dates[dates.length - 1]}T12:00:00${tzSuffix()}` : undefined,
+      created: dates.at(-1),
     });
   }
   return out;

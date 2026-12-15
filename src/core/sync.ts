@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { expandHome, type Config } from './config.js';
 import { withLock } from './lock.js';
-import { atomicWrite, normalize, parse, serialize } from './vault.js';
+import { atomicWrite, normalize, parse, parseJson, serialize } from './vault.js';
 
 /**
  * Personal rules (`rules/*.md`, frontmatter `targets: {<host>: <file>}`, body = file content) and personal skills
@@ -20,6 +20,7 @@ interface Pair {
   /** canonical content on the vault side, null if absent */
   vault: Buffer | null;
   canon(target: Buffer): Buffer;
+  isEmpty(target: Buffer): boolean;
   toTarget(existing: Buffer | null): Buffer;
   adopt(target: Buffer): Promise<void>;
 }
@@ -83,6 +84,7 @@ async function rulePairs(cfg: Config, errors: string[]): Promise<Pair[]> {
       target: path.resolve(expandHome(target)),
       vault: canonText(body),
       canon: (t) => canonText(t.toString('utf8')),
+      isEmpty: (t) => normalize(t.toString('utf8')).trim().length === 0,
       toTarget: (existing) => formatLikeExisting(canonText(body).toString('utf8'), existing),
       adopt: (t) => atomicWrite(file, serialize(meta, canonText(t.toString('utf8')).toString('utf8'), doc)),
     });
@@ -93,7 +95,7 @@ async function rulePairs(cfg: Config, errors: string[]): Promise<Pair[]> {
 async function skillPairs(cfg: Config): Promise<Pair[]> {
   const raw = await readOpt(path.join(cfg.vault, '.amv.json'));
   if (!raw) return [];
-  const amv = JSON.parse(raw.toString('utf8')) as { skills_dir?: Record<string, string> };
+  const amv = parseJson<{ skills_dir?: Record<string, string> }>(raw.toString('utf8'));
   const rawRoot = amv.skills_dir?.[cfg.host];
   if (!rawRoot) return [];
   const root = path.resolve(expandHome(rawRoot));
@@ -120,6 +122,7 @@ async function skillPairs(cfg: Config): Promise<Pair[]> {
         target: path.join(root, skill.name, rel),
         vault,
         canon: (t) => (text ? canonText(t.toString('utf8')) : t),
+        isEmpty: (t) => (text ? normalize(t.toString('utf8')).trim().length === 0 : t.length === 0),
         toTarget: (existing) => (text ? formatLikeExisting(vault!.toString('utf8'), existing) : vault!),
         adopt: (t) => atomicWrite(vFile, text ? canonText(t.toString('utf8')) : t),
       });
@@ -170,8 +173,8 @@ export async function syncAll(
         if (!v) action = base ? 'stale' : 'adopt'; // only on the native side: deleted in the vault, or added by an agent
         else if (!t) action = 'write';
         else if (sha(t) === base) action = 'write';
-        // an emptied native file is far more likely a tool accident than an edit: never spread it into the vault
-        else if (sha(v) === base && raw!.length > 0) action = 'adopt';
+        // an emptied or whitespace-only native file is far more likely a tool accident than an edit: never spread it into the vault
+        else if (sha(v) === base && !p.isEmpty(raw!)) action = 'adopt';
         else action = prefer === 'vault' ? 'write' : prefer === 'target' ? 'adopt' : 'conflict';
         if (action === 'stale') res.stale.push(p.target);
         else if (action === 'conflict') res.conflicts.push(`${p.key} ⇄ ${p.target}`);

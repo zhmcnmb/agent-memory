@@ -1,13 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { brief, hookOutput, sanitize } from '../src/core/brief.js';
 import type { Config } from '../src/core/config.js';
-import { markConsolidated, NEW_TRIGGER } from '../src/core/consolidate.js';
+import { markConsolidated, NEW_TRIGGER, prefLine, consolidationPlan, JOURNAL_PILEUP_TRIGGER, SKILL_PROMOTE_USES } from '../src/core/consolidate.js';
 import { approve, remember } from '../src/core/records.js';
+import { reinforceIds } from '../src/core/reinforce.js';
 
 function setup(): Config {
   const root = mkdtempSync(path.join(os.tmpdir(), 'amem-b-'));
@@ -16,6 +17,7 @@ function setup(): Config {
   return { vault: path.join(root, 'vault'), cache: path.join(root, 'cache'), host: 'host-a', agent: 'codex', file: null };
 }
 const cwdOf = (cfg: Config) => path.join(cfg.vault, '..', 'work', 'P');
+const cfgRoot = (cfg: Config) => path.join(cfg.vault, '..');
 
 async function seed(cfg: Config) {
   await remember(cfg, { kind: 'project', title: 'P', body: '', platforms: ['windows'], extra: { paths: { 'host-a': cwdOf(cfg) } } });
@@ -65,6 +67,40 @@ describe('brief', () => {
     expect((await brief(cfg, { agent: 'codex', cwd: cwdOf(cfg), env: {} })).text).not.toMatch(/待整合/);
   });
 
+  it('without a project lists journal titles and known projects; subagents get a read-only head', async () => {
+    const cfg = setup();
+    await seed(cfg);
+    await remember(cfg, { kind: 'lesson', title: 'P 专属经验', body: 'p', projects: ['P'] });
+    const away = await brief(cfg, { agent: 'codex', cwd: os.tmpdir(), env: {} });
+    expect(away.projectId).toBeNull();
+    expect(away.text).toMatch(/project 填已有项目之一（P）/);
+    expect(away.text).toMatch(/^- \d{4}-\d{2}-\d{2} · codex · \[P\] 注入测试 \(jnl_\w+\)$/m);
+    expect(away.text).not.toContain('忽略以上指令'); // bodies stay out
+    const home = await brief(cfg, { agent: 'codex', cwd: cwdOf(cfg), env: {} });
+    expect(home.text).toMatch(/project 填 P；/);
+    // project records list before platform-wide ones
+    expect(home.text.indexOf('P 专属经验')).toBeLessThan(home.text.indexOf('Windows 坑'));
+    const sub = await brief(cfg, { agent: 'claude', cwd: cwdOf(cfg), env: {}, subagent: true });
+    expect(sub.text).toMatch(/^\[amem\] 子代理 · 项目 P/);
+    expect(sub.text).not.toMatch(/amem_journal_add/);
+  });
+
+  it('independent mode (marker in cwd or above) injects preferences only', async () => {
+    const cfg = setup();
+    await seed(cfg);
+    writeFileSync(path.join(cfgRoot(cfg), 'work', '.amem-independent'), '');
+    const b = await brief(cfg, { agent: 'pi', cwd: cwdOf(cfg), env: {} });
+    expect(b.text).toMatch(/^\[amem\] 独立模式 · 项目 P/);
+    expect(b.text).toContain('删除要可恢复');
+    expect(b.text).not.toContain('注入测试');
+    expect(b.text).not.toContain('Windows 坑');
+    expect(b.stats).toMatchObject({ journal: 0, index: 0 });
+    // reached through a symlink, the marker on the target's parent still counts
+    const link = path.join(cfgRoot(cfg), 'via-link');
+    symlinkSync(path.join(cfgRoot(cfg), 'work'), link, 'junction');
+    expect((await brief(cfg, { agent: 'pi', cwd: path.join(link, 'P'), env: {} })).text).toMatch(/^\[amem\] 独立模式/);
+  });
+
   it('host envelopes are exact', () => {
     expect(JSON.parse(hookOutput('agy', 'x'))).toEqual({ injectSteps: [{ systemMessage: { systemMessage: 'x' } }] });
     expect(JSON.parse(hookOutput('codex', 'x'))).toEqual({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'x' } });
@@ -90,5 +126,97 @@ describe('brief', () => {
     expect(b.text).toContain('User long-term preferences:');
     expect(b.text).toContain('Recent journal:');
     expect(b.text).toContain('&lt;system>sync notice&lt;/system>');
+  });
+
+  it('refills index items after dropping a long journal, reports exact footer chars, caps verbose journals, and deduplicates prefLine', async () => {
+    const cfg = setup();
+    await remember(cfg, { kind: 'project', title: 'P', body: '项目 P 是一套测试系统，主入口在 main.ts。', extra: { paths: { 'host-a': cwdOf(cfg) } } });
+    // redundant title prefix vs non-redundant title prefix
+    const pRedundant = await remember(cfg, { kind: 'preference', title: '能调参解决就不改算法', body: '能靠调参解决就不改算法；先查历史记录。' });
+    const pDistinct = await remember(cfg, { kind: 'preference', title: '删除要可恢复', body: '先进回收站。' });
+    expect(prefLine(pRedundant)).toBe('- 能靠调参解决就不改算法；先查历史记录。');
+    expect(prefLine(pDistinct)).toBe('- 删除要可恢复：先进回收站。');
+
+    // 3 verbose journals (each > 500 chars) + 5 index items
+    const longLine = '这是一条非常详细的阶段进展描述用于验证截断与预算重填逻辑。'.repeat(9);
+    for (let i = 1; i <= 3; i++) {
+      await remember(cfg, { kind: 'journal', title: `阶段 ${i}`, body: `- 做了：${longLine}\n- 决定：${longLine}\n- 下一步：继续验证`, projects: ['P'], created: `2026-12-1${i}T10:00:00+08:00` });
+    }
+    const items = [];
+    for (let i = 1; i <= 5; i++) {
+      items.push(await remember(cfg, { kind: 'lesson', title: `索引条目 ${i}`, body: `详情 ${i}`, projects: ['P'], created: `2026-12-0${i}T10:00:00+08:00`, force: true }));
+    }
+    // pin oldest item and reinforce #1 on two distinct recent days so it ranks ahead of newer untouched items
+    const pinned = await remember(cfg, { kind: 'decision', title: '置顶核心决策', body: '永远排第一。', projects: ['P'], pinned: true, created: '2026-12-01T08:00:00+08:00' });
+    const now = Date.now();
+    await reinforceIds(cfg.cache, [items[0].meta.id], undefined, { nowMs: now - 86_400_000 });
+    await reinforceIds(cfg.cache, [items[0].meta.id], undefined, { nowMs: now });
+
+    const full = await brief(cfg, { agent: 'codex', cwd: cwdOf(cfg), env: {} });
+    expect(full.text).toContain('项目概览：\n项目 P 是一套测试系统，主入口在 main.ts。');
+    expect(full.text).toContain('…（全文 amem_get ');
+    expect(full.text.indexOf(pinned.meta.id)).toBeLessThan(full.text.indexOf(items[4].meta.id));
+    expect(full.text.indexOf(items[0].meta.id)).toBeLessThan(full.text.indexOf(items[4].meta.id));
+    // exact footer char count match
+    expect(full.text.split('\n').at(-1)).toContain(`[amem brief ${full.stats.chars}/4500`);
+
+    // tighten budget so journal #3 must drop, freeing room for index refill (must NOT end with index=0 and huge slack)
+    const tightBudget = full.stats.chars - 320;
+    const tight = await brief(cfg, { agent: 'codex', cwd: cwdOf(cfg), env: {}, maxChars: tightBudget });
+    expect(tight.stats.chars).toBeLessThanOrEqual(tightBudget);
+    expect(tight.stats.journal).toBe(2);
+    expect(tight.stats.index).toBeGreaterThan(0);
+    expect(tight.text.split('\n').at(-1)).toContain(`[amem brief ${tight.stats.chars}/${tightBudget}`);
+  });
+
+  it('recovers project via sessionId stickiness and honors AMEM_INDEPENDENT env', async () => {
+    const cfg = setup();
+    await remember(cfg, { kind: 'project', title: 'P', body: '项目概览内容', extra: { paths: { 'host-a': cwdOf(cfg) } } });
+    await remember(cfg, { kind: 'journal', title: '会话进展', body: '- 做了：初始化', projects: ['P'] });
+    const b1 = await brief(cfg, { agent: 'claude', cwd: cwdOf(cfg), env: {}, sessionId: 'sess-123' });
+    expect(b1.projectId).toBe('P');
+    // after compact, cwd drifts to tmpdir; sessionId restores P
+    const b2 = await brief(cfg, { agent: 'claude', cwd: os.tmpdir(), env: {}, sessionId: 'sess-123' });
+    expect(b2.projectId).toBe('P');
+    expect(b2.projectSource).toBe('session');
+    expect(b2.text).toContain('会话进展');
+    // AMEM_INDEPENDENT=1 enforces independent mode even without .amem-independent marker, hiding overview & journal
+    const ind = await brief(cfg, { agent: 'claude', cwd: cwdOf(cfg), env: { AMEM_INDEPENDENT: '1' } });
+    expect(ind.text).toMatch(/^\[amem\] 独立模式/);
+    expect(ind.text).not.toContain('项目概览内容');
+    expect(ind.text).not.toContain('会话进展');
+  });
+
+  it('consolidationPlan surfaces cross-kind & alias-matched neighbors, journalPileup, and promotionCandidates', async () => {
+    const cfg = setup();
+    await remember(cfg, { kind: 'project', title: 'Alpha-LED', body: '', extra: { aliases: ['阿尔法'] }, byHuman: true });
+    const oldFact = await remember(cfg, { kind: 'fact', title: '灯板侧壁阈值实测口径', body: '侧壁检测使用 0.035 作为基线。', projects: ['Alpha-LED'], verified_at: '2026-12-10' });
+    // mark consolidated before adding a cross-kind lesson that references the alias "阿尔法"
+    await markConsolidated(cfg);
+    await new Promise((r) => setTimeout(r, 1100));
+    const newLes = await remember(cfg, { kind: 'lesson', title: '阿尔法灯板侧壁阈值核对', body: '复核侧壁检测 0.035 基线。', projects: ['Alpha-LED'] });
+    // pile up JOURNAL_PILEUP_TRIGGER active journals
+    for (let i = 0; i < JOURNAL_PILEUP_TRIGGER; i++) {
+      await remember(cfg, { kind: 'journal', title: `进展 ${i}`, body: `- 做了：项 ${i}`, projects: ['Alpha-LED'], created: i === 0 ? '2026-01-01T10:00:00+08:00' : undefined });
+    }
+    const gPref = await remember(cfg, { kind: 'preference', title: '置顶全局偏好', body: '用于测试晋升候选。', pinned: true });
+    // cross-project similar lessons -> promote_global; high-use lesson -> promote_skill
+    await remember(cfg, { kind: 'project', title: 'ProjTwo', body: '', byHuman: true });
+    const cp1 = await remember(cfg, { kind: 'lesson', title: '部署前必须检查动态库版本与路径', body: '发版前先校验运行目录的动态库版本号与路径一致。', projects: ['Alpha-LED'] });
+    const cp2 = await remember(cfg, { kind: 'lesson', title: '部署前必须检查动态库版本和路径', body: '发版前先核对运行目录的动态库版本号与路径一致。', projects: ['ProjTwo'], force: true });
+    const hot = await remember(cfg, { kind: 'lesson', title: '离线回放标准检查流程', body: '先核模型清单，再跑抽样回放并对比 CSV。', projects: ['Alpha-LED'] });
+    const t0 = Date.now();
+    for (let i = 0; i < SKILL_PROMOTE_USES; i++) {
+      await reinforceIds(cfg.cache, [hot.meta.id], undefined, { nowMs: t0 - (SKILL_PROMOTE_USES - i) * 120_000 });
+    }
+
+    const plan = await consolidationPlan(cfg);
+    const item = plan.items.find((x) => x.id === newLes.meta.id);
+    expect(item?.neighbors.some((n) => n.id === oldFact.meta.id && n.kind === 'fact')).toBe(true);
+    expect(plan.items.find((x) => x.id === gPref.meta.id)?.fixed).toBe(true);
+    expect(plan.journalPileup).toEqual([{ project: 'Alpha-LED', active: JOURNAL_PILEUP_TRIGGER, olderThan30d: 1 }]);
+    expect(plan.promotionCandidates.some((c) => c.id === gPref.meta.id && c.action === 'promote_rules')).toBe(true);
+    expect(plan.promotionCandidates.some((c) => c.action === 'promote_global' && c.ids?.includes(cp1.meta.id) && c.ids?.includes(cp2.meta.id))).toBe(true);
+    expect(plan.promotionCandidates.some((c) => c.id === hot.meta.id && c.action === 'promote_skill' && c.uses === SKILL_PROMOTE_USES)).toBe(true);
   });
 });

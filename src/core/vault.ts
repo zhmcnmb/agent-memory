@@ -18,6 +18,10 @@ export function normalize(text: string): string {
   return text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
 }
 
+export function parseJson<T = unknown>(text: string): T {
+  return JSON.parse(text.replace(/^\uFEFF/, '')) as T;
+}
+
 export function parse(text: string): Parsed {
   const t = normalize(text);
   const m = FM.exec(t);
@@ -47,23 +51,31 @@ function isPlainObject(v: unknown): boolean {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-/** Resolve a vault-relative path; rejects `..` escapes and symlinked parents (invariant: writes stay in the vault). */
+/** Resolve a vault-relative path; rejects `..` escapes and symlinked parents or targets (invariant: I/O stays in the vault). */
 export function resolveInVault(vault: string, rel: string): string {
   if (path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) throw new Error(`path escapes vault: ${rel}`);
   const root = realpathSync(vault);
   const abs = path.join(root, rel);
+  const assertInside = (p: string) => {
+    const r = path.relative(root, realpathSync(p));
+    if (r.startsWith('..') || path.isAbsolute(r)) throw new Error(`path escapes vault via link: ${rel}`);
+  };
   let dir = path.dirname(abs);
   // walk up to the first existing ancestor and check that its real path is inside the vault
   for (;;) {
     try {
-      const real = realpathSync(dir);
-      const r = path.relative(root, real);
-      if (r.startsWith('..') || path.isAbsolute(r)) throw new Error(`path escapes vault via link: ${rel}`);
+      assertInside(dir);
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
       dir = path.dirname(dir);
     }
+  }
+  // also verify the target itself when it exists (catches file-level symlinks pointing outside the vault)
+  try {
+    assertInside(abs);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
   }
   return abs;
 }
@@ -116,16 +128,97 @@ export async function listFiles(vault: string, { archive = false } = {}): Promis
   return out.sort();
 }
 
-/** Read every record's frontmatter (no bodies kept). Used by journal/brief/project; cached by brief later. */
-export async function scanAll(cfg: Pick<Config, 'vault'>): Promise<MemRecord[]> {
-  const out: MemRecord[] = [];
-  for (const rel of await listFiles(cfg.vault)) {
+interface ScanCacheEntry {
+  size: number;
+  mtimeNs: string;
+  ino: string;
+  rec: MemRecord | null;
+}
+
+interface ScanCacheFile {
+  version: 1;
+  vault: string;
+  entries: Record<string, ScanCacheEntry>;
+}
+
+const vaultIdentity = (vault: string) => {
+  try {
+    return realpathSync(vault);
+  } catch {
+    return path.resolve(vault);
+  }
+};
+
+async function readScanCache(cacheDir: string | undefined, vaultId: string): Promise<Record<string, ScanCacheEntry> | null> {
+  if (!cacheDir) return null;
+  try {
+    const j = parseJson<Partial<ScanCacheFile>>(await fs.readFile(path.join(cacheDir, 'scan-cache.json'), 'utf8'));
+    if (j?.version === 1 && j.vault === vaultId && j.entries && typeof j.entries === 'object' && !Array.isArray(j.entries)) {
+      return j.entries;
+    }
+  } catch {
+    // cache is strictly optional: missing or corrupt simply rebuilds from Markdown files
+  }
+  return null;
+}
+
+/**
+ * Read every record in the vault.
+ * When `cfg.cache` is set, uses `<cache>/scan-cache.json` keyed by `(size, mtimeNs, ino)` so unchanged
+ * Markdown files are not re-read or re-parsed on every brief/search. Deleting or corrupting the cache
+ * never changes results; files modified within the last 50 ms are always re-parsed to prevent in-place
+ * same-tick test/editor races.
+ */
+export async function scanAll(
+  cfg: Pick<Config, 'vault'> & { cache?: string },
+  { readOnlyCache = false } = {},
+): Promise<MemRecord[]> {
+  const files = await listFiles(cfg.vault);
+  const vaultId = vaultIdentity(cfg.vault);
+  const cached = await readScanCache(cfg.cache, vaultId);
+  const nowMs = Date.now();
+  let dirty = !cached;
+  const nextEntries: Record<string, ScanCacheEntry> = {};
+
+  const parsed = await Promise.all(
+    files.map(async (rel): Promise<MemRecord | null> => {
+      const abs = path.join(cfg.vault, rel);
+      let st;
+      try {
+        st = await fs.stat(abs, { bigint: true });
+      } catch {
+        return null;
+      }
+      const size = Number(st.size);
+      const mtimeNs = st.mtimeNs.toString();
+      const ino = st.ino.toString();
+      const mtimeMs = Number(st.mtimeNs / 1_000_000n);
+      const hit = cached?.[rel];
+      if (hit && hit.size === size && hit.mtimeNs === mtimeNs && hit.ino === ino && nowMs - mtimeMs >= 50) {
+        nextEntries[rel] = hit;
+        return hit.rec;
+      }
+      dirty = true;
+      let rec: MemRecord | null = null;
+      try {
+        const { meta, body } = parse(await fs.readFile(abs, 'utf8'));
+        if (meta.amv === 1 && meta.id) rec = { meta: meta as Meta, body, path: rel };
+      } catch {
+        // a hand-broken file must not take down brief; lint reports it
+      }
+      nextEntries[rel] = { size, mtimeNs, ino, rec };
+      return rec;
+    }),
+  );
+
+  if (!dirty && cached && Object.keys(cached).length !== files.length) dirty = true;
+  if (dirty && cfg.cache && !readOnlyCache) {
     try {
-      const { meta, body } = parse(await fs.readFile(path.join(cfg.vault, rel), 'utf8'));
-      if (meta.amv === 1 && meta.id) out.push({ meta: meta as Meta, body, path: rel });
+      const payload: ScanCacheFile = { version: 1, vault: vaultId, entries: nextEntries };
+      await atomicWrite(path.join(cfg.cache, 'scan-cache.json'), JSON.stringify(payload));
     } catch {
-      // a hand-broken file must not take down brief; lint reports it
+      // fail-open: sandboxed hooks (e.g. Codex) may not be able to write to cache
     }
   }
-  return out;
+  return parsed.filter((r): r is MemRecord => r !== null);
 }

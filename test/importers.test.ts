@@ -33,7 +33,7 @@ describe('importers', () => {
       [/demo-app/i, 'demo-app'],
     ]);
     expect(a).toMatchObject({ kind: 'lesson', title: 'Alpha-Service 缓存优化', projects: ['alpha-service', 'demo-app'], reuse_rule: '先留出再回归', evidence: ['codex:rollout_summaries/2026-11-20T01-00-00-ab-x.md'] });
-    expect(a.created).toMatch(/^2026-11-20T12:00:00/);
+    expect(a.created).toBe('2026-11-20');
     expect(a.body).toMatch(/^压测门禁。\n\n\*\*任务：\*\*\n- Task 1: 压测, success\n\n## Reusable knowledge\n\n- 基准样本/);
     expect(b.projects).toEqual([]);
   });

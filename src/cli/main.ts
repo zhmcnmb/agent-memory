@@ -7,40 +7,42 @@ import { parseArgs } from 'node:util';
 import { expandHome, loadConfig, type Config, type Lang } from '../core/config.js';
 import { doctor, renderDoctor } from '../core/doctor.js';
 import { addJournal, importJournal, journalEntries, renderJournal } from '../core/journal.js';
-import { KINDS, ulid, type Kind, type MemRecord } from '../core/model.js';
-import { resolveProject } from '../core/project.js';
+import { KINDS, recordInScope, ulid, type Kind, type MemRecord } from '../core/model.js';
+import { BACKGROUND_KINDS, backgroundKinds, backgroundView, independentAt } from '../core/independent.js';
+import { resolveCanonicalProject, resolveProject } from '../core/project.js';
 import { consolidationPlan, markConsolidated } from '../core/consolidate.js';
-import { brief, cwdFromHookInput, hookOutput, type Format } from '../core/brief.js';
+import { brief, hookInputInfo, hookOutput, lookupSessionProject, type Format } from '../core/brief.js';
 import { syncAll, type Prefer } from '../core/sync.js';
 import { lint } from '../core/lint.js';
 import { buildGraph, type Edge } from '../core/links.js';
-import { scanAll } from '../core/vault.js';
+import { parseJson, scanAll, serialize } from '../core/vault.js';
 import { claudeItems, codexMemoryItems, codexNoteItems, codexSummaryItems, importItems, piItems, projectMatchersFromCards, type Item } from '../core/importers.js';
+import { reinforceIds } from '../core/reinforce.js';
 import { search } from '../core/search.js';
-import { AmemError, approve, archive, get, remember, update, type Patch, type RememberInput } from '../core/records.js';
-import { serialize } from '../core/vault.js';
+import { getStats, recordStat, renderStats } from '../core/stats.js';
+import { AmemError, approve, archive, get, remember, supersede, update, type Patch, type RememberInput } from '../core/records.js';
 
 const HELP = `amem — cross-agent memory on a Markdown vault
 
 Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME] [--lang zh|en]
 
-  brief [--agent A] [--cwd DIR] [--format text|claude|codex|agy|pi] [--max-chars N] [--hook]
+  brief [--agent A] [--cwd DIR] [--format text|claude|codex|agy|pi] [--max-chars N] [--hook] [--subagent]
                                                    session-start context; --hook reads the host's stdin JSON; never fails
   init [--vault DIR] [--host ID] [--config FILE] [--lang zh|en]
                                                    create vault (~/.agent-memory) and config (~/.config/amem/config.json)
   doctor [--cwd DIR]                               check Node, config, vault, cache, project resolution, and lint health
   remember --kind K --title T [--body TEXT|-] [--project P]... [--scope S] [--platform X]...
            [--agents A]... [--confidence C] [--applies-to T] [--reuse-rule T] [--verified-at D]
-           [--evidence E]... [--tag T]... [--private] [--supersedes ID]... [--related ID]... [--valid-until D] [--human] [--force]
+           [--evidence E]... [--tag T]... [--pinned] [--private] [--supersedes ID]... [--related ID]... [--valid-until D] [--human] [--force]
            project cards: [--alias A]... [--path HOST=DIR]... [--git-remote URL]
-  search QUERY [--kind K]... [--project P] [--all] [--expand] [-n N]
+  search QUERY [--kind K]... [--project P] [--all] [--expand] [-n|--limit N]
   get ID
-  update ID [--title T] [--body TEXT|-] [--tag T]... [--confidence C] ... [--human]
+  update ID [--title T] [--body TEXT|-] [--tag T]... [--confidence C] [--pinned] ... [--human]
   supersede OLD_ID --title T [--body TEXT|-] [...remember options]
   approve ID          (humans only: proposed -> active)
   archive ID          (moves to _archive/, recoverable)
-  journal add --project P --title T [--body TEXT|-]
-  journal show [PROJECT] [-n N]
+  journal add --project P --title T [--body TEXT|-] [--supersedes JNL_ID]...
+  journal show [PROJECT] [-n|--limit N]
   journal import FILE --project P [--dry-run]
   import pi FILE | codex-summary FILE | codex-memory FILE | codex-notes DIR [--skip S]... [--fact S]...
   import claude DIR --only NAME[:kind]...           native memories -> active records [--project P]... [--dry-run]
@@ -49,6 +51,7 @@ Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME] [
   nudge --agent A [--hook] [--window-hours N]       PreCompact hook: reminder when A wrote nothing recently
   sync [--dry-run] [--prefer vault|target]           copy vault rules/ and skills/ to agents' native files (two-way; runs in brief --hook)
   consolidate [--done]                              new records + likely duplicates to merge; --done marks it finished
+  stats [--days N]                                  local activity counts (created by agent, recall rate, updates, cleanups)
 
 Body: --body - reads stdin. Kinds: ${KINDS.join(', ')}.`;
 
@@ -80,6 +83,7 @@ const OPTIONS = {
   'window-hours': { type: 'string' },
   evidence: { type: 'string', multiple: true },
   tag: { type: 'string', multiple: true },
+  pinned: { type: 'boolean' },
   private: { type: 'boolean' },
   supersedes: { type: 'string', multiple: true },
   alias: { type: 'string', multiple: true },
@@ -89,11 +93,14 @@ const OPTIONS = {
   force: { type: 'boolean' },
   all: { type: 'boolean' },
   n: { type: 'string', short: 'n' },
+  limit: { type: 'string' },
   format: { type: 'string' },
   'max-chars': { type: 'string' },
   hook: { type: 'boolean' },
+  subagent: { type: 'boolean' },
   'dry-run': { type: 'boolean' },
   done: { type: 'boolean' },
+  days: { type: 'string' },
   only: { type: 'string', multiple: true },
   skip: { type: 'string', multiple: true },
   fact: { type: 'string', multiple: true },
@@ -101,6 +108,13 @@ const OPTIONS = {
 } as const;
 
 type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>['values'];
+
+function posInt(raw: string | undefined, name: string, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new AmemError('invalid', `${name} must be a positive integer, got ${JSON.stringify(raw)}`);
+  return n;
+}
 
 async function readBody(v: Values): Promise<string | undefined> {
   if (v.body !== '-') return v.body;
@@ -137,6 +151,7 @@ function rememberInput(v: Values, body: string): RememberInput {
     related: v.related,
     evidence: v.evidence,
     tags: v.tag,
+    pinned: v.pinned,
     private: v.private,
     supersedes: v.supersedes,
     byHuman: v.human,
@@ -160,6 +175,7 @@ function patchFrom(v: Values, body: string | undefined): Patch {
   if (v.platform) p.platforms = v.platform;
   if (v.agents) p.agents = v.agents;
   if (v.project) p.projects = v.project;
+  if (v.pinned !== undefined) p.pinned = v.pinned;
   if (v.private !== undefined) p.private = v.private;
   return p;
 }
@@ -172,7 +188,7 @@ export async function init(v: { config?: string; vault?: string; host?: string; 
   for (const d of ['preferences', 'lessons', 'decisions', 'facts', 'projects', '_views', '_archive']) await fs.mkdir(path.join(vault, d), { recursive: true });
   const amv = path.join(vault, '.amv.json');
   let spec: Record<string, unknown> = {};
-  if (existsSync(amv)) spec = JSON.parse(await fs.readFile(amv, 'utf8'));
+  if (existsSync(amv)) spec = parseJson<Record<string, unknown>>(await fs.readFile(amv, 'utf8'));
   if (!spec.vault_id) await fs.writeFile(amv, JSON.stringify({ ...spec, amv: 1, vault_id: ulid() }, null, 2) + '\n');
   if (!existsSync(configFile)) {
     await fs.mkdir(path.dirname(configFile), { recursive: true });
@@ -190,6 +206,10 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
   // journal bodies start with "- ": glue string options to their value so parseArgs does not call them ambiguous
   const args: string[] = [];
   for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--') {
+      args.push(...argv.slice(i));
+      break;
+    }
     const o = OPTIONS[argv[i].slice(2) as keyof typeof OPTIONS];
     if (argv[i].startsWith('--') && o?.type === 'string' && i + 1 < argv.length) args.push(`${argv[i]}=${argv[++i]}`);
     else args.push(argv[i]);
@@ -197,7 +217,6 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
   const { values: v, positionals: pos } = parseArgs({ args, options: OPTIONS, allowPositionals: true, strict: true });
   const [cmd, sub, arg] = pos;
   if (!cmd || v.help) return { out: HELP, text: HELP };
-  if (cmd === 'init') return { out: await init(v) };
   if (cmd === 'doctor') {
     const rep = await doctor({ vault: v.vault, host: v.host, agent: v.agent, lang: v.lang as Lang | undefined }, { cwd: v.cwd ?? process.cwd() });
     if (!rep.ok) process.exitCode = 1;
@@ -205,6 +224,11 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
   }
   if (cmd === 'brief') return runBrief(v);
   if (cmd === 'nudge') return runNudge(v);
+  // check BOTH process.cwd() and --cwd (plus AMEM_INDEPENDENT env) so passing --cwd /tmp cannot escape independent mode
+  const independent = independentAt(process.cwd(), process.env) || (v.cwd ? independentAt(v.cwd, process.env) : false);
+  if (independent && !['search', 'get', 'project'].includes(cmd))
+    throw new AmemError('invalid', `independent mode (AMEM_INDEPENDENT or .amem-independent at cwd): only search, get, project; report conclusions instead of writing`);
+  if (cmd === 'init') return { out: await init(v) };
   const cfg: Config = loadConfig({ vault: v.vault, host: v.host, agent: v.agent, lang: v.lang as Lang | undefined });
   switch (cmd) {
     case 'remember': {
@@ -212,8 +236,14 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
       return { out: { id: r.meta.id, path: r.path, status: r.meta.status }, text: `${r.meta.status} ${r.meta.id} ${r.path}` };
     }
     case 'search': {
-      const projectId = v.project?.[0] ?? (await resolveProject(cfg, v.cwd ?? process.cwd())).projectId;
-      const hits = await search(cfg, { text: need(sub, 'QUERY'), kinds: v.kind as Kind[] | undefined, projectId, all: v.all, limit: Number(v.n ?? 10), expand: v.expand });
+      const limit = posInt(v.limit ?? v.n, '-n/--limit', 10);
+      const all = await scanAll(cfg, { readOnlyCache: independent });
+      const projectId = v.project?.[0] ?? (await resolveProject(cfg, v.cwd ?? process.cwd(), process.env, all)).projectId;
+      const hits = await search(cfg, { text: need(sub, 'QUERY'), kinds: independent ? backgroundKinds(v.kind) : (v.kind as Kind[] | undefined), projectId, all: v.all && !independent, limit, expand: v.expand && !independent }, all);
+      if (!independent) {
+        await recordStat(cfg.cache, { searches: 1, ...(hits.length > 0 && { found: 1, recalled: hits.length }) }, cfg.timezone);
+        if (hits.length) await reinforceIds(cfg.cache, hits.slice(0, 3).map((h) => h.id), cfg.timezone);
+      }
       return {
         out: hits,
         text:
@@ -223,9 +253,24 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
       };
     }
     case 'get': {
-      const r = await get(cfg, need(sub, 'ID'));
+      const id = need(sub, 'ID');
+      if (independent) {
+        const raw = await get(cfg, id);
+        let isBg: ((target: string) => boolean) | undefined;
+        if (raw.body.includes('[[')) {
+          const g = buildGraph(await scanAll(cfg, { readOnlyCache: true }));
+          isBg = (target) => {
+            const resolved = g.resolve(target);
+            return resolved ? BACKGROUND_KINDS.includes(resolved.meta.kind) : !/(^|\/)journal\/|^(les|jnl|prj)_/.test(target);
+          };
+        }
+        const r = backgroundView(raw, isBg);
+        return { out: r, text: show(r) };
+      }
       const g = buildGraph(await scanAll(cfg));
-      const links = g.links(g.get(r.meta.id) ?? r);
+      const r = g.get(id) ?? (await get(cfg, id));
+      await reinforceIds(cfg.cache, [r.meta.id], cfg.timezone);
+      const links = g.links(r);
       const lines = Object.entries(links).flatMap(([k, es]) => (es as Edge[]).map((e) => `${k}: ${e.id} [${e.kind}/${e.status}] ${e.title}`));
       return { out: { ...r, links }, text: [show(r), ...lines].join('\n') };
     }
@@ -234,19 +279,11 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
       return { out: { id: r.meta.id, path: r.path, status: r.meta.status }, text: `updated ${r.meta.id}` };
     }
     case 'supersede': {
-      const old = await get(cfg, need(sub, 'OLD_ID'));
+      const oldId = need(sub, 'OLD_ID');
       const i = rememberInput(v, (await readBody(v)) ?? '');
-      const r = await remember(cfg, {
-        ...i,
-        kind: (v.kind?.[0] as Kind) ?? old.meta.kind,
-        scope: i.scope ?? old.meta.scope,
-        projects: i.projects ?? old.meta.projects,
-        platforms: i.platforms ?? old.meta.platforms,
-        hosts: i.hosts ?? old.meta.hosts,
-        agents: i.agents ?? old.meta.agents,
-        supersedes: [old.meta.id, ...(i.supersedes ?? [])],
-      });
-      return { out: { id: r.meta.id, path: r.path, status: r.meta.status }, text: `${r.meta.status} ${r.meta.id} supersedes ${old.meta.id}` };
+      const { kind: _k, supersedes: extraSupersedes, ...rest } = i;
+      const r = await supersede(cfg, [oldId], { ...rest, kind: v.kind?.[0] as Kind | undefined, extraSupersedes });
+      return { out: { id: r.meta.id, path: r.path, status: r.meta.status, supersedes: r.meta.supersedes }, text: `${r.meta.status} ${r.meta.id} supersedes ${(r.meta.supersedes ?? [oldId]).join(', ')}` };
     }
     case 'approve': {
       const r = await approve(cfg, need(sub, 'ID'));
@@ -258,12 +295,21 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
     }
     case 'journal': {
       if (sub === 'add') {
-        const r = await addJournal(cfg, need(v.project?.[0], '--project'), need(v.title, '--title'), (await readBody(v)) ?? '');
-        return { out: { id: r.meta.id, path: r.path }, text: `added ${r.meta.id}` };
+        const all = await scanAll(cfg);
+        const resolved = resolveCanonicalProject(need(v.project?.[0], '--project'), all);
+        const r = await addJournal(cfg, resolved.id, need(v.title, '--title'), (await readBody(v)) ?? '', v.supersedes);
+        return {
+          out: { id: r.meta.id, path: r.path, project: resolved.id, ...(resolved.canonicalizedFrom && { resolved_from: resolved.canonicalizedFrom }) },
+          text: `added ${r.meta.id}${resolved.canonicalizedFrom ? ` (project -> ${resolved.id})` : ''}`,
+        };
       }
       if (sub === 'show') {
-        const entries = (await journalEntries(cfg, arg ?? v.project?.[0])).slice(0, Number(v.n ?? 10));
-        return { out: entries.map((r) => ({ id: r.meta.id, created: r.meta.created, agent: r.meta.source.agent, project: r.meta.projects?.[0], title: r.meta.title, body: r.body })), text: renderJournal(entries) };
+        const limit = posInt(v.limit ?? v.n, '-n/--limit', 10);
+        const rawProj = arg ?? v.project?.[0];
+        const all = await scanAll(cfg);
+        const proj = rawProj ? resolveCanonicalProject(rawProj, all).id : undefined;
+        const entries = (await journalEntries(cfg, proj, all)).slice(0, limit);
+        return { out: entries.map((r) => ({ id: r.meta.id, created: r.meta.created, agent: r.meta.source.agent, project: r.meta.projects?.[0], title: r.meta.title, body: r.body })), text: renderJournal(entries, !proj) };
       }
       if (sub === 'import') {
         const res = await importJournal(cfg, need(arg, 'FILE'), need(v.project?.[0], '--project'), { dryRun: v['dry-run'] });
@@ -301,8 +347,24 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
     case 'consolidate': {
       if (v.done) return { out: { consolidated_at: await markConsolidated(cfg) } };
       const p = await consolidationPlan(cfg);
-      const lines = p.items.map((i) => `${i.id} [${i.kind}] ${i.title}\n${i.neighbors.map((n) => `    ~ ${n.id} ${n.title}`).join('\n')}`);
-      return { out: p, text: [`due: ${p.due} ${p.reasons.join(', ')} | since ${p.since ?? 'never'} | global prefs ${p.globalPrefChars} chars`, ...lines, ...p.longPreferences.map((l) => `long: ${l.id} ${l.title} (${l.chars})`), ...p.expired.map((x) => `expired: ${x.id} ${x.title} (${x.valid_until})`), ...p.staleFacts.map((x) => `stale: ${x.id} ${x.title} (${x.verified_at})`)].join('\n') };
+      const lines = p.items.map((i) => `${i.id} [${i.kind}${i.fixed ? '/fixed' : ''}] ${i.title}\n${i.neighbors.map((n) => `    ~ ${n.id} [${n.kind}] ${n.title}`).join('\n')}`);
+      return {
+        out: p,
+        text: [
+          `due: ${p.due} ${p.reasons.join(', ')} | since ${p.since ?? 'never'} | global prefs ${p.globalPrefChars} chars`,
+          ...lines,
+          ...p.longPreferences.map((l) => `long: ${l.id}${l.fixed ? ' [fixed]' : ''} ${l.title} (${l.chars})`),
+          ...p.expired.map((x) => `expired: ${x.id} ${x.title} (${x.valid_until})`),
+          ...p.staleFacts.map((x) => `stale: ${x.id} ${x.title} (${x.verified_at})`),
+          ...p.journalPileup.map((j) => `journals: ${j.project} (${j.active} active, ${j.olderThan30d} >30d)`),
+          ...p.promotionCandidates.map((c) => `promote[${c.action}]: ${c.id} [${c.kind}] ${c.title} (${c.reason})`),
+        ].join('\n'),
+      };
+    }
+    case 'stats': {
+      const days = posInt(v.days, '--days', 7);
+      const rep = await getStats(cfg, days);
+      return { out: rep, text: renderStats(rep) };
     }
     case 'project': {
       const r = await resolveProject(cfg, v.cwd ?? process.cwd());
@@ -319,12 +381,15 @@ async function runBrief(v: Values): Promise<{ out: unknown; text: string }> {
   const agent = v.agent ?? (format === 'text' ? 'unknown' : format);
   const t0 = performance.now();
   try {
-    const cwd = v.cwd ?? (v.hook ? cwdFromHookInput(await readStdinQuick()) : undefined) ?? process.cwd();
+    const info = v.hook ? hookInputInfo(await readStdinQuick()) : {};
+    const cwd = v.cwd ?? info.cwd ?? process.cwd();
+    const independent = independentAt(process.cwd(), process.env) || independentAt(cwd, process.env);
+    const maxChars = v['max-chars'] !== undefined ? posInt(v['max-chars'], '--max-chars', 8000) : undefined;
     const cfg = loadConfig({ vault: v.vault, host: v.host, agent, lang: v.lang as Lang | undefined });
     const en = cfg.lang === 'en';
     // hosts edit rules in the vault (Obsidian) or natively; every session start reconciles them, never blocking the brief
     // short lock wait: if another session is syncing, this one skips; changes land next session
-    const s = v.hook ? await syncAll(cfg, { lockTimeoutMs: 300 }).catch((e: Error) => ({ conflicts: [], errors: [e.message] })) : null;
+    const s = v.hook && !v.subagent && !independent ? await syncAll(cfg, { lockTimeoutMs: 300 }).catch((e: Error) => ({ conflicts: [], errors: [e.message] })) : null;
     const extraHints: string[] = [];
     if (s?.conflicts.length)
       extraHints.push(
@@ -338,7 +403,7 @@ async function runBrief(v: Values): Promise<{ out: unknown; text: string }> {
           ? `[amem] rules/skills sync error: ${s.errors.slice(0, 3).join('; ')}. Run amem sync for details.`
           : `[amem] 规则/技能同步出错：${s.errors.slice(0, 3).join('；')}。运行 amem sync 查看。`,
       );
-    const b = await brief(cfg, { agent, cwd, maxChars: v['max-chars'] ? Number(v['max-chars']) : undefined, extraHints });
+    const b = await brief(cfg, { agent, cwd, maxChars, extraHints, subagent: v.subagent === true, independent, sessionId: info.sessionId });
     return { out: { ...b, ms: Math.round(performance.now() - t0) }, text: hookOutput(format, b.text) };
   } catch (e) {
     const en = (v.lang ?? process.env.AMEM_LANG)?.toLowerCase().startsWith('en');
@@ -351,25 +416,38 @@ async function runBrief(v: Values): Promise<{ out: unknown; text: string }> {
 
 /**
  * PreCompact hook (Claude: its stdout becomes instructions for the compaction summary). Silent when this agent wrote to
- * amem recently (scoped to the current project when detected); otherwise asks the summary to carry a to-do. Fail-open.
+ * amem recently (scoped to the current project or its platforms when detected); otherwise asks the summary to carry a to-do. Fail-open.
  */
 async function runNudge(v: Values): Promise<{ out: unknown; text: string }> {
   try {
     const raw = v.hook ? await readStdinQuick() : '';
-    const cwd = v.cwd ?? (raw ? cwdFromHookInput(raw) : undefined) ?? process.cwd();
+    const info = raw ? hookInputInfo(raw) : {};
+    const cwd = v.cwd ?? info.cwd ?? process.cwd();
+    // an independent worker is told not to write; asking it to would contradict that
+    if (independentAt(process.cwd(), process.env) || independentAt(cwd, process.env))
+      return { out: { wrote: false, independent: true, event: v.event ?? 'pre-compact' }, text: '' };
     const cfg = loadConfig({ vault: v.vault, host: v.host, agent: v.agent, lang: v.lang as Lang | undefined });
     const hours = Number(v['window-hours'] ?? 4);
-    const since = Date.now() - (Number.isFinite(hours) && hours > 0 ? hours : 4) * 3_600_000;
+    const win = Number.isFinite(hours) && hours > 0 ? hours : 4;
+    const since = Date.now() - win * 3_600_000;
     const all = await scanAll(cfg);
-    const proj = await resolveProject(cfg, cwd, process.env, all);
+    let proj = await resolveProject(cfg, cwd, process.env, all);
+    if (!proj.projectId && info.sessionId) {
+      const sticky = await lookupSessionProject(cfg.cache, info.sessionId);
+      if (sticky) {
+        const card = all.find((r) => r.meta.kind === 'project' && r.meta.status === 'active' && (r.meta.projects?.[0] ?? r.meta.id.slice(4)) === sticky);
+        proj = { projectId: sticky, source: 'session', card };
+      }
+    }
+    const platforms = (proj.card?.meta.platforms as string[] | undefined) ?? [];
     // created only: updated also moves when another agent supersedes the record; project cards are metadata, not session notes
-    const inScope = (r: MemRecord) => r.meta.kind !== 'project' && (!proj.projectId || r.meta.projects?.includes(proj.projectId) || r.meta.scope === 'global');
+    const inScope = (r: MemRecord) => r.meta.kind !== 'project' && (!proj.projectId || recordInScope(r, proj.projectId, platforms, cfg.host));
     const wrote = all.some((r) => r.meta.source.agent === cfg.agent && inScope(r) && (Date.parse(r.meta.created) || 0) >= since);
     const text = wrote
       ? ''
       : cfg.lang === 'en'
-        ? 'Add one to-do item at the end of the summary: this session has not written to amem yet. After compaction, decide whether completed task conclusions, user decisions, or reusable lessons should be saved with amem_journal_add / amem_remember; ignore if none.'
-        : '在摘要末尾单列一条待办：本次会话还没有写入 amem。压缩后先判断已完成的任务结论、用户决定和可复用经验；有则用 amem_journal_add / amem_remember 写入，没有则忽略这条待办。';
+        ? `Add one to-do item at the end of the summary: ${cfg.agent} has written nothing to amem in the last ${win} hours. After compaction, save conclusions that affect later work, user decisions and reusable lessons with amem_journal_add / amem_remember (a journal on the same task supersedes the previous one); ignore if none.`
+        : `在摘要末尾单列一条待办：${cfg.agent} 最近 ${win} 小时没有写入 amem。压缩后先判断影响后续工作的结论、用户决定和可复用经验；有则用 amem_journal_add / amem_remember 写入（同一任务的 journal 用 supersedes 取代上一条），没有则忽略这条待办。`;
     return { out: { wrote, projectId: proj.projectId, event: v.event ?? 'pre-compact' }, text };
   } catch {
     return { out: { error: true }, text: '' };

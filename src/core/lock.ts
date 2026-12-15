@@ -33,6 +33,11 @@ async function stale(dir: string): Promise<boolean> {
   return !!st && Date.now() - st.mtimeMs > 5_000;
 }
 
+/** Remove a lock dir with retries for Windows transient EBUSY/EPERM when a contender reads owner.json concurrently. */
+async function rmDir(dir: string): Promise<void> {
+  await fs.rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 40 });
+}
+
 /** Cross-process mutex: `mkdir` is atomic on NTFS and POSIX. Lives in the cache dir (per host), never in the vault. */
 export async function withLock<T>(cacheDir: string, fn: () => Promise<T>, { timeoutMs = 10_000, name = 'vault' } = {}): Promise<T> {
   const dir = path.join(cacheDir, 'locks', `${name}.lock`);
@@ -47,7 +52,7 @@ export async function withLock<T>(cacheDir: string, fn: () => Promise<T>, { time
       if (await stale(dir)) {
         // rename first so only one contender removes it
         const grave = `${dir}.stale-${randomBytes(4).toString('hex')}`;
-        if (await fs.rename(dir, grave).then(() => true, () => false)) await fs.rm(grave, { recursive: true, force: true });
+        if (await fs.rename(dir, grave).then(() => true, () => false)) await rmDir(grave).catch(() => {});
         continue;
       }
       if (Date.now() > deadline) throw new Error(`lock busy: ${dir}`);
@@ -55,11 +60,19 @@ export async function withLock<T>(cacheDir: string, fn: () => Promise<T>, { time
     }
   }
   const token = randomBytes(8).toString('hex');
+  let ownerWritten = false;
   try {
     await fs.writeFile(path.join(dir, 'owner.json'), JSON.stringify({ pid: process.pid, host: os.hostname(), at: Date.now(), token } satisfies Owner));
+    ownerWritten = true;
     return await fn();
   } finally {
     // release only our own lock: if it was reclaimed meanwhile, the directory belongs to someone else
-    if ((await readOwner(dir))?.token === token) await fs.rm(dir, { recursive: true, force: true });
+    const cur = await readOwner(dir);
+    if (ownerWritten ? cur?.token === token : cur === null) {
+      // rename out of the lock path first so waiting contenders can acquire immediately even if Windows holds owner.json briefly
+      const grave = `${dir}.rel-${randomBytes(4).toString('hex')}`;
+      if (await fs.rename(dir, grave).then(() => true, () => false)) await rmDir(grave).catch(() => {});
+      else await rmDir(dir).catch(() => {});
+    }
   }
 }

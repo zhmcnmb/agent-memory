@@ -8,9 +8,9 @@
 
 ## 核心特性
 
-- **纯文本真源**：所有记忆以带 YAML frontmatter 的 Markdown 文件保存，可直接用 Obsidian 浏览、编辑与查看 `[[wikilink]]` 关联图谱，零外部数据库依赖；即便在 Obsidian 中手工重命名文件仍可通过 frontmatter `id` 定位。
-- **开场上下文注入（`brief`）**：按当前工作目录自动识别项目，将有效偏好、最近项目日志与相关记忆索引按字符预算裁剪后注入会话，支持中英文输出（`lang: "zh" | "en"`）及 Claude / Codex / Antigravity / Pi 的 Hook 封装格式（失败自动降级，退出码保持 0）。
-- **内置中英文 BM25 检索**：中文按单字 + 双字切分、英文按词切分，支持跨词序匹配、项目加权、过期/陈旧事实标记、1 跳图谱扩展与写入去重提示。
+- **纯文本真源**：所有记忆以带 YAML frontmatter 的 Markdown 文件保存，可直接用 Obsidian 浏览、编辑与查看 `[[wikilink]]` 关联图谱，零外部数据库依赖；本地缓存目录自动维护按 `(size, mtimeNs, ino)` 校验的增量解析缓存 `scan-cache.json`（删除或损坏自动无损重建）；即便在 Obsidian 中手工重命名文件仍可通过 frontmatter `id` 定位。
+- **开场上下文注入（`brief`）**：按当前工作目录自动识别项目（支持 git worktree / submodule 与 `session_id` 会话粘性恢复），将有效偏好（去重标题前缀）、项目概览（`project.md` 正文）、最近项目日志（单条限长）与相关记忆索引（支持 `pinned` 与 30 天半衰期强化评分 `reinforce.json`，合并时继承历史热度）按字符预算裁剪并贪心回填后注入会话，支持中英文输出（`lang: "zh" | "en"`）及 Claude / Codex / Antigravity / Pi 的 Hook 封装格式（失败自动降级，退出码保持 0）。
+- **内置中英文 BM25 检索**：中文按单字 + 双字切分、英文支持复合标识符拆分（`.`、`_`、`-`、`/`、驼峰与字母数字边界），带多子句噪声门控、查询侧项目名/别名加权、极性/数字/反义词查重守卫与矛盾近邻提示、过期/陈旧事实标记、1 跳图谱扩展与写入去重提示。
 - **最小权限与安全边界**：
   - 写入前扫描并拦截高置信度密钥（API Key、Token、私钥、数据库连接密码等），导入与注入时自动脱敏；
   - 路径解析校验真实路径，拒绝目录穿越与符号链接越界；
@@ -86,6 +86,9 @@ amem supersede <OLD_ID> --title "新标题" --body "修订后的结论"
 amem consolidate
 amem consolidate --done
 
+# 查看本地活动统计（按 agent 写入量、检索命中率、更新/清理计数）
+amem stats --days 7
+
 # 只读健康检查（断链、重复 ID、状态/位置不一致、.amv.json、规则与冲突副本）
 amem lint
 
@@ -112,25 +115,27 @@ amem sync --dry-run
 | 工具 | 说明 |
 |---|---|
 | `amem_brief` | 获取当前项目开场上下文 |
-| `amem_search` | 按关键词检索共享记忆，支持按类型/项目过滤与 1 跳图谱扩展 |
+| `amem_search` | 按关键词检索共享记忆，支持按类型过滤、按项目加权与 1 跳图谱扩展 |
 | `amem_get` | 按单个或批量 ID（最多 10 条）获取完整记录及双向关联 |
 | `amem_remember` | 写入 `preference` / `lesson` / `decision` / `fact`，自动检测疑似重复并返回近邻 |
 | `amem_update` | 编辑自己创建的活跃记录，或为任意记录补充 `related` 关联 |
-| `amem_supersede` | 用新记录取代一条或多条过时/重复记录，旧记录保留为 `superseded` |
-| `amem_consolidate` | 获取待合并的新增记录、过长偏好、过期项与陈旧事实；完成后传 `done: true` |
-| `amem_journal_add` | 写入项目日志（正文不超过 5 行） |
-| `amem_journal_show` | 查看项目日志，支持按日期或日志 ID 定位前后条目 |
+| `amem_supersede` | 用新记录取代一条或多条过时/重复记录（支持跨知识类型合并传 `kind`、传 `force` 强制写入），旧记录保留为 `superseded` |
+| `amem_consolidate` | 获取待合并的新增记录（跨类型近邻）、过长偏好、过期项、陈旧事实、journal 堆积与晋升候选；完成后传 `done: true` |
+| `amem_journal_add` | 写入项目日志（必须传 `project`，取开场头部的项目 id；正文不超过 5 行；同一任务的后续进展用 `supersedes` 取代上一条） |
+| `amem_journal_show` | 查看项目日志（不传 `project` 时看各项目最新），支持按日期或日志 ID 定位前后条目 |
 
 ### SessionStart / PreCompact Hook
 
-- **开场注入**：`amem brief --format <claude|codex|agy|pi> --hook`（自动从 stdin 读取 `cwd` 或 `workspacePaths[0]`）
-- **压缩前提醒**：`amem nudge --agent <name> --hook`（按当前项目与全局范围检查近 4 小时是否写入过记忆，未写入则在摘要末尾追加待办）
+- **开场注入**：`amem brief --format <claude|codex|agy|pi> --hook`（自动从 stdin 读取 `cwd` 或 `workspacePaths[0]`）；子代理加 `--subagent`，只给只读用法提示
+- MCP 服务进程的 cwd 不是 agent 的工作目录，所以 MCP 工具不从 cwd 推断项目：项目由调用方传入
+- **独立模式**：工作目录或上级目录有 `.amem-independent` 文件，或设置了环境变量 `AMEM_INDEPENDENT=1` 时，开场只注入偏好；检索只返回 fact、decision、preference，journal、lesson 与项目概览不可读，写入一律拒绝。CLI 同时校验进程 cwd 与 `--cwd`（防止 `--cwd` 绕过）并阻断 `init`；Pi 与 MCP 均识别 `AMEM_INDEPENDENT=1`（无开场 Hook 的宿主在独立模式下仍可调用强制独立版的 `amem_brief`）
+- **压缩前提醒**：`amem nudge --agent <name> --hook`（按当前项目、所属平台、当前主机与全局范围检查该 agent 近 4 小时是否写入过记忆，未写入则在摘要末尾追加待办）
 
 ## Vault 目录与数据模型
 
 ```text
 <vault>/
-├── .amv.json                  # Vault 元数据（amv 版本、vault_id、consolidated_at、skills_dir）
+├── .amv.json                  # Vault 元数据（amv 版本、vault_id、timezone、consolidated_at、skills_dir）；timezone 是所有时间戳统一用的 IANA 时区
 ├── preferences/               # 用户长期偏好（pref_*）
 ├── lessons/                   # 可复用踩坑与经验（les_*）
 ├── decisions/                 # 长期技术/流程决定（dec_*）
@@ -144,7 +149,7 @@ amem sync --dry-run
 └── _archive/                  # 归档记录（保留相对路径，可恢复）
 ```
 
-每条记录包含 `amv: 1` 的 YAML frontmatter，核心字段包括 `id`、`kind`、`title`、`status`（`proposed | active | superseded | archived`）、`scope`（`global | project | platform | host`）、`source`、`created`，以及可选的 `projects`、`platforms`、`related`、`supersedes`、`superseded_by`、`verified_at`、`valid_until`、`evidence`、`tags`、`private`。
+每条记录包含 `amv: 1` 的 YAML frontmatter，核心字段包括 `id`、`kind`、`title`、`status`（`proposed | active | superseded | archived`）、`scope`（`global | project | platform | host`）、`source`、`created`，以及可选的 `projects`、`platforms`、`related`、`supersedes`、`superseded_by`、`verified_at`、`valid_until`、`evidence`、`tags`、`pinned`、`private`。
 
 ## 开发与测试
 

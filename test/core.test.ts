@@ -36,6 +36,8 @@ describe('model', () => {
     expect(validate(base({ created: '2026-12-11 13:30' }))).toContain('created must be a valid ISO 8601 time with offset');
     expect(validate(base({ created: '2026-02-30T10:00:00+08:00' }))).toContain('created must be a valid ISO 8601 time with offset');
     expect(validate(base({ id: 'pref_X' }))).toContain('id must start with les_');
+    expect(validate(base({ kind: 'journal', id: newId('journal'), scope: 'global', projects: ['P'] }))).toContain('journal must have scope=project');
+    expect(validate(base({ kind: 'project', id: 'prj_P', scope: 'global', projects: ['P'] }))).toContain('project must have scope=project');
   });
 
   it('builds collision-free, Windows-safe paths', () => {
@@ -82,6 +84,15 @@ describe('vault io', () => {
       return; // no symlink privilege on this Windows account
     }
     expect(() => resolveInVault(v, 'lessons/new/x.md')).toThrow(/link/);
+    // also reject file-level symlinks pointing outside the vault
+    await fs.mkdir(path.join(v, 'facts'), { recursive: true });
+    await fs.writeFile(path.join(outside, 'secret.md'), 'outside');
+    try {
+      symlinkSync(path.join(outside, 'secret.md'), path.join(v, 'facts', 'escape.md'), 'file');
+      expect(() => resolveInVault(v, 'facts/escape.md')).toThrow(/link/);
+    } catch {
+      // file symlink may require Developer Mode / SeCreateSymbolicLinkPrivilege on Windows
+    }
   });
 
   it('atomic write: exclusive refuses to overwrite, leaves no temp files', async () => {
@@ -157,4 +168,40 @@ describe('lock', () => {
     expect(await fs.readFile(counter, 'utf8')).toBe('200');
     expect(await fs.readdir(path.join(cache, 'locks'))).toEqual([]);
   }, 60_000);
+});
+
+describe('vault timezone', () => {
+  it('writes the same calendar date for the same instant on any host', async () => {
+    const { isoNow, tzSuffix } = await import('../src/core/model.js');
+    const d = new Date('2026-12-14T05:30:00Z'); // 13:30 in Taipei, 21:30 the day before in Los Angeles
+    expect(isoNow('Asia/Taipei', d)).toBe('2026-12-14T13:30:00+08:00');
+    expect(isoNow('America/Los_Angeles', d)).toBe('2026-12-13T21:30:00-08:00');
+    expect(tzSuffix('Asia/Kolkata', d)).toBe('+05:30');
+    expect(Date.parse(isoNow('Asia/Taipei', d))).toBe(d.getTime());
+    // an imported day keeps that day's offset, not today's (DST)
+    const { noonOn } = await import('../src/core/model.js');
+    expect(noonOn('2026-07-15', 'America/Los_Angeles')).toBe('2026-07-15T12:00:00-07:00');
+    expect(noonOn('2026-01-15', 'America/Los_Angeles')).toBe('2026-01-15T12:00:00-08:00');
+  });
+
+  it('reads the zone from .amv.json and rejects a bad one', async () => {
+    const { loadConfig } = await import('../src/core/config.js');
+    const vault = mkdtempSync(path.join(os.tmpdir(), 'amem-tz-'));
+    expect(loadConfig({ vault }, {}).timezone).toBeUndefined();
+    await fs.writeFile(path.join(vault, '.amv.json'), JSON.stringify({ amv: 1, timezone: 'Asia/Taipei' }));
+    expect(loadConfig({ vault }, {}).timezone).toBe('Asia/Taipei');
+    await fs.writeFile(path.join(vault, '.amv.json'), JSON.stringify({ amv: 1, timezone: 'Taipei' }));
+    expect(() => loadConfig({ vault }, {})).toThrow(/bad .amv.json timezone/);
+  });
+
+  it('lint flags timestamps outside the vault zone', async () => {
+    const { lint } = await import('../src/core/lint.js');
+    const vault = mkdtempSync(path.join(os.tmpdir(), 'amem-tzl-'));
+    await fs.mkdir(path.join(vault, 'lessons'));
+    const rec = (created: string) => `---\namv: 1\nid: les_01M9HYSNPHABF18HSGZR9Y7X2${created.endsWith('08:00') && !created.includes('-08') ? '8' : '9'}\nkind: lesson\ntitle: t\nstatus: active\nscope: global\nsource: { agent: a, host: h }\ncreated: ${created}\n---\nx\n`;
+    await fs.writeFile(path.join(vault, 'lessons', 'a.md'), rec('2026-12-14T13:30:00+08:00'));
+    await fs.writeFile(path.join(vault, 'lessons', 'b.md'), rec('2026-12-13T21:30:00-08:00'));
+    const issues = await lint({ vault, timezone: 'Asia/Taipei' });
+    expect(issues.filter((i) => /not in vault timezone/.test(i.msg)).map((i) => i.path)).toEqual(['lessons/b.md']);
+  });
 });

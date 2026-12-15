@@ -6,18 +6,22 @@
 import { brief } from '../../dist/core/brief.js';
 import { loadConfig } from '../../dist/core/config.js';
 import { syncAll } from '../../dist/core/sync.js';
+import { independentAt, INDEPENDENT_TOOLS } from '../../dist/core/independent.js';
 import { callTool, toText, TOOLS } from '../../dist/mcp/server.js';
 
 export default function (pi: any) {
   let snapshot: string | null = null;
+  let sessionProjectId: string | null = null;
   const cfg = () => loadConfig({ agent: 'pi' });
+  // Pi runs in the session's cwd, so the marker or AMEM_INDEPENDENT decides once: independent sessions see read-only background tools and never sync
+  const independent = independentAt(process.cwd(), process.env);
 
   // snapshot once per session so the system prompt stays byte-stable across turns (prefix cache)
   pi.on('session_start', async () => {
     try {
       const c = cfg();
       const en = c.lang === 'en';
-      const s = await syncAll(c, { lockTimeoutMs: 300 }).catch((e: Error) => ({ conflicts: [], errors: [e.message] }));
+      const s = independent ? { conflicts: [], errors: [] } : await syncAll(c, { lockTimeoutMs: 300 }).catch((e: Error) => ({ conflicts: [], errors: [e.message] }));
       const extraHints: string[] = [];
       if (s.conflicts.length)
         extraHints.push(
@@ -31,7 +35,9 @@ export default function (pi: any) {
             ? `[amem] rules/skills sync error: ${s.errors.slice(0, 3).join('; ')}. Run amem sync for details.`
             : `[amem] 规则/技能同步出错：${s.errors.slice(0, 3).join('；')}。运行 amem sync 查看。`,
         );
-      snapshot = (await brief(c, { agent: 'pi', cwd: process.cwd(), extraHints })).text;
+      const b = await brief(c, { agent: 'pi', cwd: process.cwd(), extraHints, independent });
+      snapshot = b.text;
+      sessionProjectId = b.projectId;
     } catch (e) {
       snapshot = `[amem] brief failed (skipped): ${(e as Error).message}`;
     }
@@ -42,7 +48,7 @@ export default function (pi: any) {
     return { systemPrompt: `${event.systemPrompt}\n\n${snapshot}` };
   });
 
-  for (const t of TOOLS.filter((t) => t.name !== 'amem_brief')) {
+  for (const t of TOOLS.filter((t) => (independent ? INDEPENDENT_TOOLS.has(t.name) : t.name !== 'amem_brief'))) {
     pi.registerTool({
       name: t.name,
       label: t.name,
@@ -50,7 +56,8 @@ export default function (pi: any) {
       parameters: t.inputSchema,
       async execute(_id: string, params: Record<string, unknown>) {
         try {
-          const out = await callTool(cfg(), t.name, params ?? {});
+          const args = t.name === 'amem_search' && sessionProjectId && !params?.project ? { ...params, project: sessionProjectId } : (params ?? {});
+          const out = await callTool(cfg(), t.name, args, { independent });
           return { content: [{ type: 'text', text: toText(out) }], details: {} };
         } catch (e) {
           return { content: [{ type: 'text', text: `amem error: ${(e as Error).message}` }], details: {}, isError: true };

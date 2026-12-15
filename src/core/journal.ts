@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import type { Config } from './config.js';
-import { assertSafeSegment, newId, tzSuffix, type MemRecord } from './model.js';
+import { assertSafeSegment, newId, noonOn, type MemRecord } from './model.js';
 import { redact } from './redact.js';
 import { remember } from './records.js';
 import { scanAll } from './vault.js';
 
-export function addJournal(cfg: Config, project: string, title: string, body: string): Promise<MemRecord> {
-  return remember(cfg, { kind: 'journal', title, body, projects: [assertSafeSegment(project, 'project id')] });
+export function addJournal(cfg: Config, project: string, title: string, body: string, supersedes?: string[]): Promise<MemRecord> {
+  return remember(cfg, { kind: 'journal', title, body, projects: [assertSafeSegment(project, 'project id')], supersedes });
 }
 
 // compare instants, not strings: Linux and Windows write different UTC offsets
@@ -20,9 +20,12 @@ export async function journalEntries(cfg: Config, project?: string, all?: MemRec
     .sort(byNewest);
 }
 
-/** Same look as the old `.agents/journal.md`: `## YYYY-MM-DD · agent · title` + body. */
-export function renderJournal(entries: MemRecord[]): string {
-  return entries.map((r) => `## ${r.meta.created.slice(0, 10)} · ${r.meta.source.agent} · ${r.meta.title}\n${r.body.trim()}`).join('\n\n');
+/** `## YYYY-MM-DD · agent · [project] title (id)` + body; the id is what supersedes takes. */
+export const journalHead = (r: MemRecord, withProject: boolean) =>
+  `${r.meta.created.slice(0, 10)} · ${r.meta.source.agent} · ${withProject ? `[${r.meta.projects?.[0]}] ` : ''}${r.meta.title} (${r.meta.id})`;
+
+export function renderJournal(entries: MemRecord[], withProject = false): string {
+  return entries.map((r) => `## ${journalHead(r, withProject)}\n${r.body.trim()}`).join('\n\n');
 }
 
 const HEAD = /^## (\d{4}-\d{2}-\d{2})\s*(?:·\s*([^·\n]+?)\s*·\s*)?(.+?)\s*$/;
@@ -65,7 +68,7 @@ export async function importJournal(cfg: Config, file: string, project: string, 
         body: redact(rest.join('\n').trim() || '-'),
         projects: [project],
         status: 'active',
-        created: `${m[1]}T12:00:00${tzSuffix()}`, // same-day order comes from the id
+        created: noonOn(m[1], cfg.timezone), // same-day order comes from the id
         id: newId('journal', Date.now() + n),
         extra: { import: { source: 'journal', hash } },
       },

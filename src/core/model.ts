@@ -37,6 +37,7 @@ export interface Meta {
   superseded_by?: string | null;
   evidence?: string[];
   tags?: string[];
+  pinned?: boolean;
   private?: boolean;
   [key: string]: unknown;
 }
@@ -63,16 +64,33 @@ export function newId(kind: Kind, now = Date.now()): string {
   return `${PREFIX[kind]}_${ulid(now)}`;
 }
 
-/** Local UTC offset as `+08:00`. */
-export function tzSuffix(d = new Date()): string {
-  const off = -d.getTimezoneOffset();
+/** UTC offset in minutes of `tz` (IANA name) at `d`; the process zone when tz is unset. */
+function offsetMinutes(d: Date, tz?: string): number {
+  if (!tz) return -d.getTimezoneOffset();
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      .formatToParts(d)
+      .map((x) => [x.type, x.value]),
+  );
+  return Math.round((Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(d.getTime() / 1000) * 1000) / 60_000);
+}
+
+/** UTC offset as `+08:00` in the vault zone (config `timezone`). */
+export function tzSuffix(tz?: string, d = new Date()): string {
+  const off = offsetMinutes(d, tz);
   const p = (n: number) => String(Math.trunc(Math.abs(n))).padStart(2, '0');
   return `${off >= 0 ? '+' : '-'}${p(off / 60)}:${p(off % 60)}`;
 }
 
-/** ISO 8601 with the local UTC offset, e.g. 2026-12-11T13:30:00+08:00 */
-export function isoNow(d = new Date()): string {
-  return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 19) + tzSuffix(d);
+/** ISO 8601 in the vault zone, e.g. 2026-12-11T13:30:00+08:00: every host writes the same calendar date for the same instant. */
+export function isoNow(tz?: string, d = new Date()): string {
+  return new Date(d.getTime() + offsetMinutes(d, tz) * 60_000).toISOString().slice(0, 19) + tzSuffix(tz, d);
+}
+
+/** Local noon of a calendar date in the vault zone, for imports that only know the day: the offset is that day's, not today's (DST). */
+export function noonOn(date: string, tz?: string): string {
+  const guess = new Date(`${date}T12:00:00Z`);
+  return `${date}T12:00:00${tzSuffix(tz, new Date(guess.getTime() - offsetMinutes(guess, tz) * 60_000))}`;
 }
 
 const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
@@ -142,20 +160,33 @@ export function validate(m: Partial<Meta>): string[] {
   if (m.confidence != null && !CONFIDENCE.includes(m.confidence)) e.push(`confidence must be one of ${CONFIDENCE.join('|')}`);
   for (const k of ['projects', 'platforms', 'hosts', 'agents', 'supersedes', 'evidence', 'tags', 'related'] as const) if (!arr(k)) e.push(`${k} must be a list of strings`);
   if ((m.scope === 'project' || m.kind === 'journal' || m.kind === 'project') && !m.projects?.length) e.push('projects required for this scope/kind');
+  if ((m.kind === 'journal' || m.kind === 'project') && m.scope !== 'project') e.push(`${m.kind} must have scope=project`);
   if (m.scope === 'platform' && !m.platforms?.length) e.push('platforms required when scope=platform');
   if (m.scope === 'host' && !m.hosts?.length) e.push('hosts required when scope=host');
   if (m.kind === 'fact' && !day(m.verified_at)) e.push('fact needs verified_at (a real date YYYY-MM-DD)');
+  if (m.pinned != null && typeof m.pinned !== 'boolean') e.push('pinned must be boolean');
   if (m.private != null && typeof m.private !== 'boolean') e.push('private must be boolean');
   return e;
 }
 
+/** Whether a record is visible for the given project, project platforms, and host. */
+export function recordInScope(r: MemRecord, projectId: string | null, platforms: string[], host: string): boolean {
+  const m = r.meta;
+  switch (m.scope) {
+    case 'global': return true;
+    case 'project': return !!projectId && !!m.projects?.includes(projectId);
+    case 'platform': return !!m.platforms?.some((p) => platforms.includes(p));
+    case 'host': return !!m.hosts?.includes(host);
+  }
+}
+
 /** Local calendar date, the unit of valid_until / verified_at. */
-export const today = () => isoNow().slice(0, 10);
+export const today = (tz?: string, d = new Date()) => isoNow(tz, d).slice(0, 10);
 export const STALE_DAYS = 90;
 /** valid_until is the last day it holds */
-export const isExpired = (m: Meta, d = today()) => !!m.valid_until && m.valid_until < d;
+export const isExpired = (m: Meta, d: string) => !!m.valid_until && m.valid_until < d;
 /** a fact not re-verified for STALE_DAYS should be checked before reuse */
-export const isStale = (m: Meta, d = today()) => m.kind === 'fact' && !!m.verified_at && Date.parse(d) - Date.parse(m.verified_at.slice(0, 10)) > STALE_DAYS * 86_400_000; // calendar days, like isExpired
+export const isStale = (m: Meta, d: string) => m.kind === 'fact' && !!m.verified_at && Date.parse(d) - Date.parse(m.verified_at.slice(0, 10)) > STALE_DAYS * 86_400_000; // calendar days, like isExpired
 
 const NEXT: Record<Status, Status[]> = {
   proposed: ['active', 'superseded', 'archived'],

@@ -38,7 +38,15 @@ describe('init, doctor, expandHome, and project-scoped nudge', () => {
 
     const ok = await doctor({ cache }, { cwd: root, env: { AMEM_CONFIG: cfgFile } });
     expect(ok.ok).toBe(true);
+    expect(ok.checks.some((c) => c.name === 'stats')).toBe(true);
     expect(renderDoctor(ok)).toContain('doctor: ok');
+
+    const stRun = spawnSync(process.execPath, [cli, 'stats', '--days', '7', '--json'], {
+      env: { ...process.env, AMEM_VAULT: vault, AMEM_CACHE: cache, AMEM_CONFIG: path.join(root, 'none.json') },
+      encoding: 'utf8',
+    });
+    expect(stRun.status).toBe(0);
+    expect(JSON.parse(stRun.stdout)).toMatchObject({ windowDays: 7, searches: 0, recallRate: null });
 
     writeFileSync(path.join(vault, '.amv.json'), '{broken');
     const badAmv = await doctor({ cache }, { cwd: root, env: { AMEM_CONFIG: cfgFile } });
@@ -83,6 +91,28 @@ describe('init, doctor, expandHome, and project-scoped nudge', () => {
       encoding: 'utf8',
     });
     expect(onB.status).toBe(0);
-    expect(onB.stdout).toContain('this session has not written to amem yet');
+    expect(onB.stdout).toContain('claude has written nothing to amem in the last 4 hours');
+
+    // platform-scoped write matching the project's platforms counts as recent activity
+    const dirC = path.join(root, 'work', 'proj-c');
+    mkdirSync(dirC, { recursive: true });
+    await remember(cfg, { kind: 'project', title: 'proj-c', body: '', platforms: ['halcon'], extra: { paths: { 'host-a': dirC } } });
+    await remember(cfg, { kind: 'lesson', title: 'HALCON 平台经验', body: '平台通用结论。', scope: 'platform', platforms: ['halcon'] });
+    const onC = spawnSync(process.execPath, [cli, 'nudge', '--agent', 'claude', '--hook'], {
+      input: JSON.stringify({ cwd: dirC }),
+      env,
+      encoding: 'utf8',
+    });
+    expect(onC.status).toBe(0);
+    expect(onC.stdout).toBe('');
+
+    // independent mode via AMEM_INDEPENDENT stays silent on nudge
+    const onInd = spawnSync(process.execPath, [cli, 'nudge', '--agent', 'claude', '--hook'], {
+      input: JSON.stringify({ cwd: dirB }),
+      env: { ...env, AMEM_INDEPENDENT: '1' },
+      encoding: 'utf8',
+    });
+    expect(onInd.status).toBe(0);
+    expect(onInd.stdout).toBe('');
   });
 });

@@ -3,6 +3,8 @@ import path from 'node:path';
 import { configCandidates, loadConfig, type Config } from './config.js';
 import { lint } from './lint.js';
 import { resolveProject } from './project.js';
+import { getStats } from './stats.js';
+import { parseJson } from './vault.js';
 
 export interface Check {
   name: string;
@@ -54,7 +56,7 @@ export async function doctor(
     const amvPath = path.join(cfg.vault, '.amv.json');
     let amvNote = 'no .amv.json';
     try {
-      const amv = JSON.parse(await fs.readFile(amvPath, 'utf8'));
+      const amv = parseJson<{ amv?: unknown }>(await fs.readFile(amvPath, 'utf8'));
       if (!amv || typeof amv !== 'object' || Array.isArray(amv)) throw new Error('not a JSON object');
       amvNote = `amv=${amv.amv ?? '?'}`;
     } catch (e) {
@@ -90,6 +92,15 @@ export async function doctor(
       name: 'lint',
       status: errs > 0 ? 'error' : warns > 0 ? 'warn' : 'ok',
       detail: `${errs} errors, ${warns} warnings, ${infos} notes`,
+    });
+
+    const st = await getStats(cfg, 7);
+    const byAgent = Object.entries(st.createdByAgent).sort((a, b) => b[1] - a[1]).map(([a, c]) => `${a}:${c}`).join(', ');
+    const recall = st.recallRate === null ? 'no searches yet' : `recall ${st.recallRate}% (${st.found}/${st.searches})`;
+    checks.push({
+      name: 'stats',
+      status: 'ok',
+      detail: `7d: ${st.totalCreated} created${byAgent ? ` (${byAgent})` : ''}, ${recall}, active ${st.active}`,
     });
   }
 
