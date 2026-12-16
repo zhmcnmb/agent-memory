@@ -87,8 +87,8 @@ describe('records', () => {
     await expect(update(cfg, j.meta.id, { body: '1\n2\n3\n4\n5\n6' })).rejects.toThrow(/at most 5/);
     await expect(update(cfg, j.meta.id, { projects: ['Q'] })).rejects.toThrow(/cannot change scope or projects/);
     await expect(update(cfg, j.meta.id, { scope: 'global' })).rejects.toThrow(/cannot change scope or projects/);
-    const card = await remember(cfg, { kind: 'project', title: 'P', body: '概览', byHuman: true });
-    await expect(update(cfg, card.meta.id, { projects: ['Q'] }, { byHuman: true })).rejects.toThrow(/cannot change scope or projects/);
+    // the first journal of P created its card
+    await expect(update(cfg, 'prj_P', { projects: ['Q'] }, { byHuman: true })).rejects.toThrow(/cannot change scope or projects/);
 
     const priv = await remember(cfg, { kind: 'lesson', title: '私密记录', body: '仅本人可见', private: true });
     await expect(update(cfg, priv.meta.id, { body: '改掉' })).rejects.toThrow(/private/);

@@ -158,7 +158,7 @@ Hosts with a session-start hook (`claude`, `codex`, `agy`, `pi`) automatically h
 ├── facts/                     # Verified facts (fct_*, requires verified_at)
 ├── projects/
 │   └── <project-id>/
-│       ├── project.md         # Project card (prj_*, paths / git_remote / aliases)
+│       ├── project.md         # Project card (prj_*, paths / git_remote / aliases; a new project's first journal creates an empty one)
 │       └── journal/           # Project journals (jnl_*)
 ├── rules/                     # Optional: managed rules synced by amem sync
 ├── skills/                    # Optional: managed skills synced by amem sync

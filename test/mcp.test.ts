@@ -54,7 +54,7 @@ describe('amem-mcp over stdio', () => {
     expect(dup.json.possible_duplicates[0].id).toBe(w.json.id);
 
     const j1 = await call('amem_journal_add', { project: 'P', title: '完成 MCP 联调', body: '- 做了：MCP' });
-    expect(j1.json.warning).toMatch(/project P has no card/);
+    expect(j1.json.note).toMatch(/new project P: card created/);
     expect((await call('amem_journal_show', { project: 'P' })).text).toMatch(new RegExp(`· codex · 完成 MCP 联调 \\(${j1.json.id}\\)`));
     // the server's cwd is not the agent's workspace: no guessing
     expect((await call('amem_journal_add', { title: 'no project', body: '-' })).json.message).toMatch(/missing project/);

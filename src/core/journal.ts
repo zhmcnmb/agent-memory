@@ -1,13 +1,18 @@
 import { createHash } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
+import path from 'node:path';
 import type { Config } from './config.js';
 import { assertSafeSegment, newId, noonOn, type MemRecord } from './model.js';
 import { redact } from './redact.js';
 import { remember } from './records.js';
 import { scanAll } from './vault.js';
 
-export function addJournal(cfg: Config, project: string, title: string, body: string, supersedes?: string[], topicKey?: string): Promise<MemRecord> {
-  return remember(cfg, { kind: 'journal', title, body, projects: [assertSafeSegment(project, 'project id')], supersedes, ...(topicKey ? { topic_key: topicKey } : {}) });
+export async function addJournal(cfg: Config, project: string, title: string, body: string, supersedes?: string[], topicKey?: string): Promise<MemRecord> {
+  const pid = assertSafeSegment(project, 'project id');
+  // a project is born with its first journal: give it a card so every brief lists the name and later sessions reuse it
+  // (paths/aliases stay for a human or agent who knows the directories; a concurrent writer may have just created it)
+  if (!existsSync(path.join(cfg.vault, 'projects', pid, 'project.md'))) await remember(cfg, { kind: 'project', title: pid, body: '' }).catch(() => {});
+  return remember(cfg, { kind: 'journal', title, body, projects: [pid], supersedes, ...(topicKey ? { topic_key: topicKey } : {}) });
 }
 
 // compare instants, not strings: Linux and Windows write different UTC offsets

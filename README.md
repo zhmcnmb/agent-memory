@@ -158,7 +158,7 @@ amem sync --dry-run
 ├── facts/                     # 环境与系统事实（fct_*，必填 verified_at）
 ├── projects/
 │   └── <project-id>/
-│       ├── project.md         # 项目卡片（prj_*，配置 paths / git_remote / aliases）
+│       ├── project.md         # 项目卡片（prj_*，配置 paths / git_remote / aliases；新项目的首条 journal 自动建一张空卡）
 │       └── journal/           # 项目阶段日志（jnl_*）
 ├── rules/                     # 可选：供 amem sync 双向同步的规则文件
 ├── skills/                    # 可选：供 amem sync 双向同步的技能目录

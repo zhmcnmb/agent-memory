@@ -290,7 +290,7 @@ export async function callTool(cfg: Config, name: string, a: Args, mode: CallMod
         ...(resolved.canonicalizedFrom && { resolved_from: resolved.canonicalizedFrom }),
         ...(r.meta.supersedes && { supersedes: r.meta.supersedes }),
         ...(recentSame.length && { recent_same_project: recentSame }),
-        ...(!resolved.card && { warning: `project ${project} has no card; known: ${known.join(', ')}` }),
+        ...(!resolved.card && { note: `new project ${project}: card created; existing projects: ${known.join(', ')}. If it is one of them, use that id from now on` }),
       };
     }
     case 'amem_journal_show': {
