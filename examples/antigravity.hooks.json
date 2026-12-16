@@ -1,14 +1,18 @@
 {
-  "hooks": {
+  "amem": {
+    "enabled": true,
     "SessionStart": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "amem brief --format agy --hook",
-            "timeout": 10
-          }
-        ]
+        "type": "command",
+        "command": "amem brief --format agy --hook",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "amem recall --format agy --hook",
+        "timeout": 5
       }
     ]
   }

@@ -38,12 +38,10 @@ const recordFields = {
   related: { ...strs, description: 'ids of records that belong with this one' },
   evidence: { ...strs, description: 'file:line, URL, report path' },
   tags: strs,
-  pinned: { type: 'boolean', description: 'pin at top of brief P3 index' },
 };
-// same names without the docs
-const KEEP_DOC = new Set(['related', 'verified_at', 'valid_until']);
+// same names without the docs (update/supersede say "Fields as amem_remember")
 const bare = Object.fromEntries(
-  Object.entries(recordFields).map(([k, v]) => [k, KEEP_DOC.has(k) ? v : 'enum' in v ? { type: v.type, enum: v.enum } : { type: v.type, ...('items' in v && { items: v.items }) }]),
+  Object.entries(recordFields).map(([k, v]) => [k, 'enum' in v ? { type: v.type, enum: v.enum } : { type: v.type, ...('items' in v && { items: v.items }) }]),
 );
 const KIND_ENUM = { type: 'array', items: { type: 'string', enum: [...DATA_KINDS, 'journal'] } };
 
@@ -139,7 +137,6 @@ function fields(a: Args) {
     related: arr(a, 'related'),
     evidence: arr(a, 'evidence'),
     tags: arr(a, 'tags'),
-    pinned: bool(a, 'pinned'),
   };
 }
 

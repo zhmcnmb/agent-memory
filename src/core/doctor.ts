@@ -1,5 +1,6 @@
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isAutoConsolidateEnabled, readAutoConsolidateState } from './auto_consolidate.js';
 import { configCandidates, loadConfig, type Config } from './config.js';
 import { lint } from './lint.js';
@@ -31,6 +32,9 @@ export async function doctor(
     status: major >= 22 ? 'ok' : 'error',
     detail: major >= 22 ? `v${process.versions.node}` : `v${process.versions.node} (requires >=22)`,
   });
+
+  const build = await buildCheck();
+  if (build) checks.push(build);
 
   let cfg: Config;
   try {
@@ -121,6 +125,26 @@ export async function doctor(
     checks,
     config: { file: cfg.file, vault: cfg.vault, cache: cfg.cache, host: cfg.host, lang: cfg.lang ?? 'zh' },
   };
+}
+
+/** Source checkout only: hooks and MCP run dist/, so a src file without a newer dist twin means edits never took effect. */
+async function buildCheck(): Promise<Check | null> {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  let files: string[];
+  try {
+    files = (await fs.readdir(path.join(root, 'src'), { recursive: true })).filter((f) => f.endsWith('.ts') && !f.endsWith('.d.ts'));
+  } catch {
+    return null; // installed package: no src/
+  }
+  const stale: string[] = [];
+  for (const f of files) {
+    const src = await fs.stat(path.join(root, 'src', f));
+    const out = await fs.stat(path.join(root, 'dist', f.replace(/\.ts$/, '.js'))).catch(() => null);
+    if (!out || out.mtimeMs < src.mtimeMs) stale.push(f.replaceAll('\\', '/'));
+  }
+  return stale.length
+    ? { name: 'build', status: 'warn', detail: `dist older than src (${stale.slice(0, 3).join(', ')}${stale.length > 3 ? ` +${stale.length - 3}` : ''}): run npm run build, then restart sessions` }
+    : { name: 'build', status: 'ok', detail: `dist up to date (${files.length} files)` };
 }
 
 export function renderDoctor(rep: DoctorReport): string {

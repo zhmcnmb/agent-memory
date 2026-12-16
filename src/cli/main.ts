@@ -20,6 +20,7 @@ import { buildGraph, type Edge } from '../core/links.js';
 import { parseJson, scanAll, serialize } from '../core/vault.js';
 import { claudeItems, codexMemoryItems, codexNoteItems, codexSummaryItems, importItems, piItems, projectMatchersFromCards, type Item } from '../core/importers.js';
 import { reinforceIds } from '../core/reinforce.js';
+import { recall } from '../core/recall.js';
 import { search } from '../core/search.js';
 import { getStats, recordStat, renderStats } from '../core/stats.js';
 import { AmemError, approve, archive, get, remember, supersede, update, type Patch, type RememberInput } from '../core/records.js';
@@ -52,6 +53,8 @@ Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME] [
   lint                                              read-only vault health check (files, chains, links, expiry)
   maintain [--dry-run] [--no-git]                   deterministic silent maintenance (cold-archive expired/old journals, repair links, GC cache, local git snapshot)
   nudge --agent A [--hook] [--window-hours N]       PreCompact hook: reminder when A wrote nothing recently
+  recall [PROMPT] [--format text|claude|codex|agy] [--hook] [--cwd DIR]
+                                                   prompt-submit hook: titles of clearly matching records, once per session; never fails
   sync [--dry-run] [--prefer vault|target]           copy vault rules/ and skills/ to agents' native files (two-way; runs in brief --hook)
   consolidate [--done] [--auto] [--provider P] [--model M] [--dry-run] [--force] [--no-git] [--quiet]
                                                     inspect consolidation plan, --done marks finished, --auto runs maintain + custom model silently
@@ -236,6 +239,7 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
   }
   if (cmd === 'brief') return runBrief(v);
   if (cmd === 'nudge') return runNudge(v);
+  if (cmd === 'recall') return runRecall(v, sub);
   // check BOTH process.cwd() and --cwd (plus AMEM_INDEPENDENT env) so passing --cwd /tmp cannot escape independent mode
   const independent = independentAt(process.cwd(), process.env) || (v.cwd ? independentAt(v.cwd, process.env) : false);
   if (independent && !['search', 'get', 'project'].includes(cmd))
@@ -494,6 +498,27 @@ async function runNudge(v: Values): Promise<{ out: unknown; text: string }> {
     return { out: { wrote, projectId: proj.projectId, event: v.event ?? 'pre-compact' }, text };
   } catch {
     return { out: { error: true }, text: '' };
+  }
+}
+
+/**
+ * Prompt-submit hook (Claude/Codex UserPromptSubmit, agy PreInvocation): inject titles of records that clearly match
+ * the user's message. Silent on no match, independent mode, or any error (fail-open).
+ */
+async function runRecall(v: Values, promptArg?: string): Promise<{ out: unknown; text: string }> {
+  const format = (v.format ?? 'text') as Format;
+  try {
+    const info = v.hook ? hookInputInfo(await readStdinQuick()) : {};
+    // agy fires PreInvocation before every model call; only the first call of a turn carries a new user message
+    if (info.invocationNum) return { out: { skipped: 'invocation' }, text: hookOutput(format, '', 'UserPromptSubmit') };
+    const cwd = v.cwd ?? info.cwd ?? process.cwd();
+    if (independentAt(process.cwd(), process.env) || independentAt(cwd, process.env))
+      return { out: { skipped: 'independent' }, text: hookOutput(format, '', 'UserPromptSubmit') };
+    const cfg = loadConfig({ vault: v.vault, host: v.host, agent: v.agent ?? (format === 'text' ? undefined : format), lang: v.lang as Lang | undefined });
+    const r = await recall(cfg, { prompt: promptArg ?? info.prompt ?? '', cwd, sessionId: info.sessionId });
+    return { out: r, text: hookOutput(format, r.text, 'UserPromptSubmit') };
+  } catch (e) {
+    return { out: { error: (e as Error).message }, text: hookOutput(format, '', 'UserPromptSubmit') };
   }
 }
 

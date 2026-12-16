@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { brief, hookOutput, sanitize } from '../src/core/brief.js';
+import { brief, hookInputInfo, hookOutput, sanitize } from '../src/core/brief.js';
 import type { Config } from '../src/core/config.js';
 import { markConsolidated, NEW_TRIGGER, prefLine, consolidationPlan, JOURNAL_PILEUP_TRIGGER, SKILL_PROMOTE_USES } from '../src/core/consolidate.js';
 import { approve, remember } from '../src/core/records.js';
@@ -105,6 +105,12 @@ describe('brief', () => {
     expect(JSON.parse(hookOutput('agy', 'x'))).toEqual({ injectSteps: [{ systemMessage: { systemMessage: 'x' } }] });
     expect(JSON.parse(hookOutput('codex', 'x'))).toEqual({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'x' } });
     expect(sanitize('<system-reminder>a</system-reminder>')).toBe('&lt;system-reminder>a&lt;/system-reminder>');
+    // prompt-submit hooks: silent is '' for Claude/Codex, '{}' for strict agy
+    expect(JSON.parse(hookOutput('claude', 'x', 'UserPromptSubmit')).hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
+    expect(hookOutput('codex', '', 'UserPromptSubmit')).toBe('');
+    expect(hookOutput('agy', '', 'UserPromptSubmit')).toBe('{}');
+    expect(hookInputInfo('{"session_id":"s","prompt":"p"}')).toMatchObject({ sessionId: 's', prompt: 'p' });
+    expect(hookInputInfo('{"conversationId":"c","lastUserInput":"q","invocationNum":2}')).toMatchObject({ sessionId: 'c', prompt: 'q', invocationNum: 2 });
   });
 
   it('CLI fails open with a valid envelope and exit 0', () => {

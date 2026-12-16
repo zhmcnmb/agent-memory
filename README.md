@@ -144,6 +144,7 @@ amem sync --dry-run
 - **开场注入**：`amem brief --format <claude|codex|agy|pi> --hook`（自动从 stdin 读取 `cwd` 或 `workspacePaths[0]`）；子代理加 `--subagent`，只给只读用法提示
 - MCP 服务进程的 cwd 不是 agent 的工作目录，所以 MCP 工具不从 cwd 推断项目：项目由调用方传入
 - **独立模式**：工作目录或上级目录有 `.amem-independent` 文件，或设置了环境变量 `AMEM_INDEPENDENT=1` 时，开场只注入偏好；检索只返回 fact、decision、preference，journal、lesson 与项目概览不可读，写入一律拒绝。CLI 同时校验进程 cwd 与 `--cwd`（防止 `--cwd` 绕过）并阻断 `init`；Pi 与 MCP 均识别 `AMEM_INDEPENDENT=1`（无开场 Hook 的宿主在独立模式下仍可调用强制独立版的 `amem_brief`）
+- **逐条回忆**：`amem recall --format <claude|codex|agy> --hook`，挂在 Claude/Codex 的 `UserPromptSubmit`、agy 的 `PreInvocation`（只在 `invocationNum` 为 0 时检索）；Pi 扩展内置。用用户原话检索 lesson、decision、fact、journal，只注入明显相关的至多 3 条标题，同一会话不重复；无命中、独立模式或出错时静默。Codex 改 `hooks.json` 后需在 Codex 里重新信任该 hook
 - **压缩前提醒**：`amem nudge --agent <name> --hook`（按当前项目、所属平台、当前主机与全局范围检查该 agent 近 4 小时是否写入过记忆，未写入则在摘要末尾追加待办）
 
 ## Vault 目录与数据模型

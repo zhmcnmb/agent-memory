@@ -18,7 +18,7 @@ export const BUDGET: Record<string, number> = { codex: 4500, claude: 8000, agy: 
 const JOURNAL_BRIEF_BODY_MAX = 420;
 const OVERVIEW_MAX_CHARS = 400;
 const OVERVIEW_MAX_LINES = 8;
-const SESSION_TTL_MS = 24 * 3_600_000;
+export const SESSION_TTL_MS = 24 * 3_600_000;
 
 export interface SessionContext {
   agent: string;
@@ -97,7 +97,7 @@ const forAgent = (r: MemRecord, agent: string) => !r.meta.agents?.length || r.me
 
 type SessionMap = Record<string, { projectId: string; at: number }>;
 
-async function readCacheJson<T>(file: string): Promise<T | null> {
+export async function readCacheJson<T>(file: string): Promise<T | null> {
   try {
     const j = parseJson(await fs.readFile(file, 'utf8'));
     return j && typeof j === 'object' && !Array.isArray(j) ? (j as T) : null;
@@ -311,24 +311,32 @@ export async function brief(cfg: Config, ctx: SessionContext): Promise<BriefPayl
   };
 }
 
-/** Host envelopes. Claude and Codex share one; agy is strict protojson, so no extra keys. */
-export function hookOutput(format: Format, text: string): string {
+/** Host envelopes. Claude and Codex share one; agy is strict protojson, so no extra keys (and `{}` when silent: empty stdout is invalid JSON there). */
+export function hookOutput(format: Format, text: string, event = 'SessionStart'): string {
   switch (format) {
     case 'claude':
     case 'codex':
-      return JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } });
+      return text ? JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: text } }) : '';
     case 'agy':
-      return JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text } }] });
+      return JSON.stringify(text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {});
     default:
       return text;
   }
 }
 
-/** Extract workspace cwd, session id, and start source (e.g. "compact") from a host hook's stdin JSON payload. */
-export function hookInputInfo(raw: string): { cwd?: string; sessionId?: string; source?: string } {
+/** Extract workspace cwd, session id, start source (e.g. "compact") and the user's prompt from a host hook's stdin JSON payload. */
+export function hookInputInfo(raw: string): { cwd?: string; sessionId?: string; source?: string; prompt?: string; invocationNum?: number } {
   try {
-    const j = parseJson<{ cwd?: string; workspacePaths?: string[]; session_id?: string; sessionId?: string; source?: string }>(raw);
-    return { cwd: j.workspacePaths?.[0] ?? j.cwd, sessionId: j.session_id ?? j.sessionId, source: typeof j.source === 'string' ? j.source : undefined };
+    const j = parseJson<{ cwd?: string; workspacePaths?: string[]; session_id?: string; sessionId?: string; conversationId?: string; source?: string; prompt?: string; lastUserInput?: string; invocationNum?: number }>(raw);
+    // Claude/Codex UserPromptSubmit: prompt; agy PreInvocation: lastUserInput + invocationNum (0 = first model call of the turn)
+    const prompt = j.prompt ?? j.lastUserInput;
+    return {
+      cwd: j.workspacePaths?.[0] ?? j.cwd,
+      sessionId: j.session_id ?? j.sessionId ?? j.conversationId,
+      source: typeof j.source === 'string' ? j.source : undefined,
+      prompt: typeof prompt === 'string' ? prompt : undefined,
+      invocationNum: typeof j.invocationNum === 'number' ? j.invocationNum : undefined,
+    };
   } catch {
     return {};
   }

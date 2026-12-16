@@ -144,6 +144,7 @@ Hosts with a session-start hook (`claude`, `codex`, `agy`, `pi`) automatically h
 - **Brief**: `amem brief --format <claude|codex|agy|pi> --hook` (reads `cwd` or `workspacePaths[0]` from stdin); subagents add `--subagent` for a read-only header and no rules sync
 - The MCP server's cwd is not the agent's workspace, so MCP tools never infer the project from it: callers pass `project`
 - **Independent mode**: when the working directory or a parent holds `.amem-independent`, or `AMEM_INDEPENDENT=1` is set, the brief injects preferences only; search returns facts, decisions and preferences only; journals, lessons and project overviews are unreadable; writes are refused. CLI checks both `process.cwd()` and `--cwd` (preventing `--cwd` bypass) and blocks `init`; Pi and MCP honor `AMEM_INDEPENDENT=1` (unhooked MCP hosts retain an independent-only `amem_brief`)
+- **Per-prompt recall**: `amem recall --format <claude|codex|agy> --hook` on Claude/Codex `UserPromptSubmit` and agy `PreInvocation` (searches only when `invocationNum` is 0); built into the Pi extension. Searches lessons, decisions, facts and journals with the user's own words and injects at most 3 clearly matching titles, each once per session; silent on no match, independent mode or error. After editing Codex `hooks.json`, re-trust the hook in Codex
 - **Before compaction**: `amem nudge --agent <name> --hook` adds a to-do to the summary when that agent wrote nothing in the last 4 hours (matching the project, its platforms, host, or global scope)
 
 ## Vault Layout

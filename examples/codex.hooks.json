@@ -10,6 +10,17 @@
           }
         ]
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "amem recall --format codex --hook",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }
