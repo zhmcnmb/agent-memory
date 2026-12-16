@@ -29,8 +29,13 @@ export interface RecallContext {
  * each shown once per session. Preferences are skipped (the brief already carries them). '' = nothing to add.
  */
 export async function recall(cfg: Config, ctx: RecallContext): Promise<{ text: string; ids: string[] }> {
-  // drop a leading slash command (agy plan mode sends "/plan <text>"); its arguments still count
-  const prompt = ctx.prompt.trim().replace(/^\/\S*\s*/, '').slice(0, MAX_PROMPT);
+  const prompt = ctx.prompt
+    // machine-written blocks (task notifications, <hc> notes, pasted content, system reminders) are not the user's words
+    .replace(/<([a-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .trim()
+    // drop a leading slash command (agy plan mode sends "/plan <text>"), not a path like /home/x/y.ts
+    .replace(/^\/[\w:-]+(?=\s|$)\s*/, '')
+    .slice(0, MAX_PROMPT);
   if (!prompt) return { text: '', ids: [] };
   const all = await scanAll(cfg);
   const projectId = (await resolveProject(cfg, ctx.cwd, ctx.env ?? process.env, all)).projectId ?? (await lookupSessionProject(cfg.cache, ctx.sessionId));
@@ -39,7 +44,13 @@ export async function recall(cfg: Config, ctx: RecallContext): Promise<{ text: s
   const map = ctx.seen || !ctx.sessionId ? null : ((await readCacheJson<SeenMap>(seenFile)) ?? {});
   const seen = ctx.seen ?? new Set(ctx.sessionId ? (map?.[ctx.sessionId]?.ids ?? []) : []);
   const floor = Math.max(MIN_SCORE, (hits[0]?.score ?? 0) * REL_TOP);
-  const pick = hits.filter((h) => h.score >= floor && !seen.has(h.id)).slice(0, MAX_HITS);
+  // search may surface what a deliberate query may see; auto-injection keeps the brief's limits (active, verified enough, this agent)
+  const meta = new Map(all.map((r) => [r.meta.id, r.meta]));
+  const injectable = (id: string) => {
+    const m = meta.get(id);
+    return !!m && m.status === 'active' && m.confidence !== 'unverified' && (!m.agents?.length || m.agents.includes(cfg.agent));
+  };
+  const pick = hits.filter((h) => h.score >= floor && !seen.has(h.id) && injectable(h.id)).slice(0, MAX_HITS);
   if (!pick.length) return { text: '', ids: [] };
   for (const h of pick) seen.add(h.id);
   if (map && ctx.sessionId) {
@@ -54,5 +65,5 @@ export async function recall(cfg: Config, ctx: RecallContext): Promise<{ text: s
     cfg.lang === 'en'
       ? '[amem] Memory that may relate to this message (titles only; amem_get <id> for the full text, ignore if unrelated):'
       : '[amem] 可能与这条消息相关的记忆（只列标题；需要时 amem_get <id> 取全文，不相关就忽略）：';
-  return { text: sanitize([head, ...pick.map((h) => `- ${h.id} ${h.title}`)].join('\n')), ids: pick.map((h) => h.id) };
+  return { text: sanitize([head, ...pick.map((h) => `- ${h.id} ${h.title.replace(/\s+/g, ' ')}`)].join('\n')), ids: pick.map((h) => h.id) };
 }

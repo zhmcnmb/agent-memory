@@ -422,6 +422,7 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
 /** Fail-open (invariant 5): any error still yields a valid envelope and exit code 0. */
 async function runBrief(v: Values): Promise<{ out: unknown; text: string }> {
   const format = (v.format ?? 'text') as Format;
+  const event = v.subagent ? 'SubagentStart' : 'SessionStart';
   const agent = v.agent ?? (format === 'text' ? 'unknown' : format);
   const t0 = performance.now();
   try {
@@ -451,13 +452,13 @@ async function runBrief(v: Values): Promise<{ out: unknown; text: string }> {
     if (v.hook && !v.subagent && !independent && b.consolidationDue?.due) {
       await maybeSpawnAutoConsolidate(cfg, fileURLToPath(import.meta.url), b.consolidationDue);
     }
-    return { out: { ...b, ms: Math.round(performance.now() - t0) }, text: hookOutput(format, b.text) };
+    return { out: { ...b, ms: Math.round(performance.now() - t0) }, text: hookOutput(format, b.text, event) };
   } catch (e) {
     const en = (v.lang ?? process.env.AMEM_LANG)?.toLowerCase().startsWith('en');
     const msg = en
       ? `[amem] brief failed and was skipped: ${(e as Error).message}. Run amem doctor to diagnose.`
       : `[amem] brief 失败，已跳过：${(e as Error).message}。运行 amem doctor 排查。`;
-    return { out: { error: msg }, text: hookOutput(format, msg) };
+    return { out: { error: msg }, text: hookOutput(format, msg, event) };
   }
 }
 

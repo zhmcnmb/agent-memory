@@ -88,9 +88,10 @@ const COPY = {
 
 /** Neutralize our own and the host's framing tags, drop invisible control/format chars, mask secrets (invariants 4, 7). */
 export function sanitize(s: string): string {
+  // strip invisible chars first, so a zero-width char cannot split a tag past the escape and rejoin afterwards
   return redact(s)
-    .replace(/<(\/?)(amem-[a-z-]*|system-reminder|system)\b/gi, '&lt;$1$2')
-    .replace(/(?![\n\t])[\p{Cc}\p{Cf}]/gu, '');
+    .replace(/(?![\n\t])[\p{Cc}\p{Cf}]/gu, '')
+    .replace(/<(\/?)(amem-[a-z-]*|system-reminder|system)\b/gi, '&lt;$1$2');
 }
 
 const forAgent = (r: MemRecord, agent: string) => !r.meta.agents?.length || r.meta.agents.includes(agent);

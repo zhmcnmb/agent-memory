@@ -55,7 +55,11 @@ export default function (pi: any) {
     // per-turn recall goes in a hidden message, not the system prompt, so the prompt prefix stays cacheable
     let content = '';
     if (!independent && event.messageType === 'user' && event.prompt) {
-      content = (await recall(cfg(), { prompt: event.prompt, cwd: process.cwd(), seen: recalled }).catch(() => ({ text: '' }))).text;
+      try {
+        content = (await recall(cfg(), { prompt: event.prompt, cwd: process.cwd(), seen: recalled })).text;
+      } catch {
+        // fail-open: a bad config must not cost this turn its brief snapshot
+      }
     }
     if (!systemPrompt && !content) return;
     return { ...(systemPrompt && { systemPrompt }), ...(content && { message: { customType: 'amem-recall', content, display: false } }) };
