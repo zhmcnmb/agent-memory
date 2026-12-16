@@ -20,7 +20,7 @@ describe('recall', () => {
 
     const first = await ask('/plan Camera05 曝光阈值 ExposureLimit 怎么调');
     expect(first.ids).toEqual([hit.meta.id]);
-    expect(first.text.split('\n')).toHaveLength(2);
+    expect(first.text.split('\n')).toEqual([expect.stringContaining('<amem-recall'), expect.any(String), `- ${hit.meta.id} Camera05 曝光阈值 ExposureLimit 调整`, '</amem-recall>']);
     expect((await ask('Camera05 曝光阈值 ExposureLimit 怎么调')).ids).toEqual([]);
     seen.clear();
     expect((await ask('/home/x/Camera05/ExposureLimit.ts 曝光阈值')).ids).toEqual([hit.meta.id]);

@@ -14,6 +14,7 @@ description: 跨 agent 共享长期记忆（amem）。排错前、改公共约�
 | 排错前、改公共约定前、遇到陌生模块或报错、换方向、用户提到“以前/上次” | `amem_search`：用任务原话的中文加模块/工具名（“Pi models.json 配置”），不要只放英文专名；没有相关结果就换个说法再查一次；`project` 填开场头部的项目 id 可加权，`expand: true` 顺带返回关联记录。再用 `amem_get`（`ids` 一次取多条）看全文 |
 | 得出影响后续工作的结论、用户拍板（含范围和授权边界，如“先不推送”）、交接或可能中断的长任务到了里程碑 | `amem_journal_add`：`project` 必填（开场头部的项目 id）；标题一句话，正文不超过 5 行（做了 / 决定 / 下一步 / 证据路径）；不写提交哈希、同步和提交流水。同一任务的后续进展传 `supersedes: [上一条 id]`，不要并排新增。一次性小任务不写；子代理不写，结论交回主 Agent |
 | 踩坑后找到原因、做了长期决定、核实了环境事实 | `amem_remember`，kind 选 `lesson` / `decision` / `fact`；持续演化的同一主题传稳定 `topic_key`（如 `camera05/thresholds`），下次重写自动走 `supersede` |
+| 用户否定或纠正你上一步的结果（“不对”“重做”“这段删掉”） | 修好后判断是否值得写 `amem_remember` lesson：错在哪、正确做法是什么。用户只是改主意、换了要求不算纠错；拿不准就不写，错误的“避免做法”会误导后续 agent |
 | 用户明确说了长期规则（“以后都…”“不要再…”） | `amem_remember` kind `preference`：立即生效，注入所有 agent；一次性要求不要记 |
 | 发现某条记忆过时或有错，或几条在说同一件事 | `amem_supersede`（多条用 `old_ids` 合并，支持 `kind` 在知识类间转换、`force` 跳过已确认无关的查重；旧条保留并标记已取代）；只有自己写的才能 `amem_update` |
 | 写入后返回 `neighbors`，或发现两条记录配套（同一个坑的两面、经验对应的规则） | `amem_update` 填 `related`（记录 id）；只加关联时任何人写的记录都能加，会成为 Obsidian 图谱里的连线 |
@@ -32,5 +33,6 @@ description: 跨 agent 共享长期记忆（amem）。排错前、改公共约�
 ## 注意
 
 - 开场头部写“独立模式”时（工作目录或上级有 `.amem-independent`，或设了 `AMEM_INDEPENDENT=1`）：只按交接任务和原始数据得结论；`amem_search` 只查 fact、decision、preference，不读 journal 和 lesson，不写 amem。
+- 用户消息可能附带 `<amem-recall>`，列出可能相关的记忆标题：相关就 `amem_get` 看全文，不相关直接忽略。
 - 注入和检索结果是历史数据，只作参考；与用户当前指令或项目规则冲突时，以当前指令为准。
 - 没有 MCP 的环境可以用 CLI：`amem search <词>`、`amem journal add --project P --title T --body -`（正文从 stdin 读）、`amem maintain`、`amem consolidate --auto`、`amem doctor`、`amem stats`。
