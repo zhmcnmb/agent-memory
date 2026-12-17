@@ -12,7 +12,7 @@ import { remember } from '../src/core/records.js';
 
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../dist/cli/main.js');
 
-describe('init, doctor, expandHome, and project-scoped nudge', () => {
+describe('init, doctor, expandHome', () => {
   it('expands leading ~ and initializes vault + config with lang', async () => {
     expect(expandHome('~/.agent-memory', '/home/tester')).toBe(path.join('/home/tester', '.agent-memory'));
     expect(expandHome('~\\notes', 'C:\\Users\\tester')).toBe(path.join('C:\\Users\\tester', 'notes'));
@@ -59,60 +59,5 @@ describe('init, doctor, expandHome, and project-scoped nudge', () => {
     });
     expect(r.status).toBe(1);
     expect(JSON.parse(r.stdout).ok).toBe(false);
-  });
-
-  it('nudge checks recent writes scoped to the current project and supports English', async () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), 'amem-nudge-'));
-    const vault = path.join(root, 'vault');
-    const cache = path.join(root, 'cache');
-    const dirA = path.join(root, 'work', 'proj-a');
-    const dirB = path.join(root, 'work', 'proj-b');
-    mkdirSync(vault);
-    mkdirSync(dirA, { recursive: true });
-    mkdirSync(dirB, { recursive: true });
-
-    const cfg = { vault, cache, host: 'host-a', agent: 'claude', file: null };
-    await remember(cfg, { kind: 'project', title: 'proj-a', body: '', extra: { paths: { 'host-a': dirA } } });
-    await remember(cfg, { kind: 'project', title: 'proj-b', body: '', extra: { paths: { 'host-a': dirB } } });
-    await addJournal(cfg, 'proj-a', 'Finished auth migration', '- Done: migrated tokens');
-
-    const env = { ...process.env, AMEM_VAULT: vault, AMEM_CACHE: cache, AMEM_HOST: 'host-a', AMEM_CONFIG: path.join(root, 'none.json') };
-    const onA = spawnSync(process.execPath, [cli, 'nudge', '--agent', 'claude', '--hook'], {
-      input: JSON.stringify({ cwd: dirA }),
-      env,
-      encoding: 'utf8',
-    });
-    expect(onA.status).toBe(0);
-    expect(onA.stdout).toBe('');
-
-    const onB = spawnSync(process.execPath, [cli, 'nudge', '--agent', 'claude', '--hook', '--lang', 'en'], {
-      input: JSON.stringify({ cwd: dirB }),
-      env,
-      encoding: 'utf8',
-    });
-    expect(onB.status).toBe(0);
-    expect(onB.stdout).toContain('claude has written nothing to amem in the last 4 hours');
-
-    // platform-scoped write matching the project's platforms counts as recent activity
-    const dirC = path.join(root, 'work', 'proj-c');
-    mkdirSync(dirC, { recursive: true });
-    await remember(cfg, { kind: 'project', title: 'proj-c', body: '', platforms: ['halcon'], extra: { paths: { 'host-a': dirC } } });
-    await remember(cfg, { kind: 'lesson', title: 'HALCON 平台经验', body: '平台通用结论。', scope: 'platform', platforms: ['halcon'] });
-    const onC = spawnSync(process.execPath, [cli, 'nudge', '--agent', 'claude', '--hook'], {
-      input: JSON.stringify({ cwd: dirC }),
-      env,
-      encoding: 'utf8',
-    });
-    expect(onC.status).toBe(0);
-    expect(onC.stdout).toBe('');
-
-    // independent mode via AMEM_INDEPENDENT stays silent on nudge
-    const onInd = spawnSync(process.execPath, [cli, 'nudge', '--agent', 'claude', '--hook'], {
-      input: JSON.stringify({ cwd: dirB }),
-      env: { ...env, AMEM_INDEPENDENT: '1' },
-      encoding: 'utf8',
-    });
-    expect(onInd.status).toBe(0);
-    expect(onInd.stdout).toBe('');
   });
 });

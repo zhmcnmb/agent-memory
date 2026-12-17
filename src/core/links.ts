@@ -82,7 +82,8 @@ export function buildGraph(all: MemRecord[], day = today()) {
     links(r: MemRecord): Links {
       return {
         related: [...(forward.get(r.meta.id)?.values() ?? [])],
-        backlinks: [...(back.get(r.meta.id)?.values() ?? [])],
+        // a project card's members are its journal/records listing, not links worth returning (dozens per card)
+        backlinks: [...(back.get(r.meta.id)?.values() ?? [])].filter((e) => e.via !== 'project'),
         supersedes: ids(r.meta.supersedes ?? [], 'supersedes'),
         superseded_by: ids([r.meta.superseded_by], 'superseded_by'),
       };

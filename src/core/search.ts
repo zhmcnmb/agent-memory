@@ -141,8 +141,6 @@ export interface Query {
   /** include superseded/archived/private bodies; default false */
   all?: boolean;
   limit?: number;
-  /** Disable relationship scoring for independent workers and internal similarity checks. */
-  graph?: boolean;
   /** attach the linked records (1 hop, both directions) of the top 3 hits */
   expand?: boolean;
 }
@@ -263,9 +261,6 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
     seen.add(t);
   }
   const hits: Hit[] = [];
-  const borderline = new Map<string, Hit>();
-  const whole = new Set(clauses.filter((s) => s.length >= 2).map((s) => s.toLowerCase()));
-  const useGraph = q.graph !== false && !q.all;
   for (const d of docs) {
     let s = 0;
     let strongMatched = 0;
@@ -292,10 +287,8 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
       if (matched && matched < strongMatched && !compounds.some((w) => d.tf.has(w))) s *= Math.sqrt(matched / strongMatched);
     }
     const m = d.r.meta;
-    // One weak clause is insufficient by itself. A whole term in the title can be
-    // corroborated by a direct link, but can never seed an expansion of its own.
-    const weak = qClauses.length >= 2 && qStrong.length >= 5 && strongMatched < 2 && matched < 2;
-    if (weak && (!useGraph || !tokenize(m.title).some((t) => whole.has(t) && qSet.has(t)))) continue;
+    // one weak clause of a long multi-topic query is not a match
+    if (qClauses.length >= 2 && qStrong.length >= 5 && strongMatched < 2 && matched < 2) continue;
     s *= CONF[m.confidence ?? 'verified'] ?? 1;
     if (m.status === 'proposed') s *= 0.5;
     if (mentioned.size) {
@@ -303,7 +296,7 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
     } else if (q.projectId && m.projects?.includes(q.projectId)) {
       s *= 1.5;
     }
-    const hit: Hit = {
+    hits.push({
       id: m.id,
       kind: m.kind,
       title: m.title,
@@ -315,38 +308,13 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
       ...(m.reuse_rule && { reuse_rule: m.reuse_rule }),
       ...(isExpired(m, d0) && { expired: true as const }),
       ...(isStale(m, d0) && { stale: true as const, verified_at: m.verified_at }),
-    };
-    if (weak) borderline.set(hit.id, hit);
-    else hits.push(hit);
+    });
   }
   if (!hits.length) return [];
   hits.sort((a, b) => b.score - a.score);
-  const graph = useGraph || q.expand ? buildGraph(pool, d0) : undefined;
-  if (graph && useGraph) {
-    // Freeze the lexical seeds. Count the strongest vote once, never cascade, and
-    // close at most a quarter of the gap to the seed without displacing it.
-    const support = new Map<string, number>();
-    for (const seed of hits.slice(0, 3)) {
-      if (seed.status !== 'active' || seed.score < hits[0].score * 0.6) continue;
-      for (const e of graph.neighbors(seed.id)) {
-        if (support.has(e.id)) continue;
-        support.set(e.id, seed.score);
-        const candidate = borderline.get(e.id);
-        if (candidate) {
-          // A rare single term can score higher than the lexical seed that rescued it.
-          candidate.score = Math.min(candidate.score, seed.score * 0.75);
-          hits.push(candidate);
-        }
-      }
-    }
-    for (const h of hits) {
-      const vote = support.get(h.id);
-      if (vote && vote > h.score) h.score = Math.round((h.score + 0.25 * Math.min(h.score, vote - h.score)) * 1000) / 1000;
-    }
-    hits.sort((a, b) => b.score - a.score);
-  }
   const top = hits.slice(0, q.limit ?? 10);
-  if (q.expand && graph) {
+  if (q.expand) {
+    const graph = buildGraph(pool, d0);
     const listed = new Set(top.map((h) => h.id));
     for (const h of top.slice(0, 3)) {
       const linked = graph.neighbors(h.id).filter((e) =>

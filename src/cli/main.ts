@@ -9,18 +9,17 @@ import { autoConsolidate, maybeSpawnAutoConsolidate } from '../core/auto_consoli
 import { doctor, renderDoctor } from '../core/doctor.js';
 import { addJournal, importJournal, journalEntries, renderJournal } from '../core/journal.js';
 import { maintain } from '../core/maintain.js';
-import { KINDS, recordInScope, today, ulid, type Kind, type MemRecord } from '../core/model.js';
+import { KINDS, today, ulid, type Kind, type MemRecord } from '../core/model.js';
 import { BACKGROUND_KINDS, backgroundKinds, backgroundView, independentAt } from '../core/independent.js';
 import { resolveCanonicalProject, resolveProject } from '../core/project.js';
 import { consolidationPlan, markConsolidated } from '../core/consolidate.js';
-import { brief, hookInputInfo, hookOutput, lookupSessionProject, type Format } from '../core/brief.js';
+import { brief, hookInputInfo, hookOutput, type Format } from '../core/brief.js';
 import { syncAll, type Prefer } from '../core/sync.js';
 import { lint } from '../core/lint.js';
 import { buildGraph, type Edge } from '../core/links.js';
 import { parseJson, scanAll, serialize } from '../core/vault.js';
 import { claudeItems, codexMemoryItems, codexNoteItems, codexSummaryItems, importItems, piItems, projectMatchersFromCards, type Item } from '../core/importers.js';
 import { reinforceIds } from '../core/reinforce.js';
-import { recall } from '../core/recall.js';
 import { search } from '../core/search.js';
 import { getStats, recordStat, renderStats } from '../core/stats.js';
 import { AmemError, approve, archive, get, remember, supersede, update, type Patch, type RememberInput } from '../core/records.js';
@@ -52,9 +51,6 @@ Usage: amem <command> [args] [--json] [--vault DIR] [--host ID] [--agent NAME] [
   project [--cwd DIR]                               which project this directory belongs to
   lint                                              read-only vault health check (files, chains, links, expiry)
   maintain [--dry-run] [--no-git]                   deterministic silent maintenance (cold-archive expired/old journals, repair links, GC cache, local git snapshot)
-  nudge --agent A [--hook] [--window-hours N]       PreCompact hook: reminder when A wrote nothing recently
-  recall [PROMPT] [--format text|claude|codex|agy] [--hook] [--cwd DIR]
-                                                   prompt-submit hook: titles of clearly matching records, once per session; never fails
   sync [--dry-run] [--prefer vault|target]           copy vault rules/ and skills/ to agents' native files (two-way; runs in brief --hook)
   consolidate [--done] [--auto] [--provider P] [--model M] [--dry-run] [--force] [--no-git] [--quiet]
                                                     inspect consolidation plan, --done marks finished, --auto runs maintain + custom model silently
@@ -87,8 +83,6 @@ const OPTIONS = {
   'topic-key': { type: 'string' },
   related: { type: 'string', multiple: true },
   expand: { type: 'boolean' },
-  event: { type: 'string' },
-  'window-hours': { type: 'string' },
   evidence: { type: 'string', multiple: true },
   tag: { type: 'string', multiple: true },
   pinned: { type: 'boolean' },
@@ -238,8 +232,6 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
     return { out: rep, text: renderDoctor(rep) };
   }
   if (cmd === 'brief') return runBrief(v);
-  if (cmd === 'nudge') return runNudge(v);
-  if (cmd === 'recall') return runRecall(v, sub);
   // check BOTH process.cwd() and --cwd (plus AMEM_INDEPENDENT env) so passing --cwd /tmp cannot escape independent mode
   const independent = independentAt(process.cwd(), process.env) || (v.cwd ? independentAt(v.cwd, process.env) : false);
   if (independent && !['search', 'get', 'project'].includes(cmd))
@@ -255,7 +247,7 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
       const limit = posInt(v.limit ?? v.n, '-n/--limit', 10);
       const all = await scanAll(cfg, { readOnlyCache: independent });
       const projectId = v.project?.[0] ?? (await resolveProject(cfg, v.cwd ?? process.cwd(), process.env, all)).projectId;
-      const hits = await search(cfg, { text: need(sub, 'QUERY'), kinds: independent ? backgroundKinds(v.kind) : (v.kind as Kind[] | undefined), projectId, all: v.all && !independent, limit, graph: !independent, expand: v.expand && !independent }, all);
+      const hits = await search(cfg, { text: need(sub, 'QUERY'), kinds: independent ? backgroundKinds(v.kind) : (v.kind as Kind[] | undefined), projectId, all: v.all && !independent, limit, expand: v.expand && !independent }, all);
       if (!independent) {
         await recordStat(cfg.cache, { searches: 1, ...(hits.length > 0 && { found: 1, recalled: hits.length }) }, cfg.timezone);
       }
@@ -459,67 +451,6 @@ async function runBrief(v: Values): Promise<{ out: unknown; text: string }> {
       ? `[amem] brief failed and was skipped: ${(e as Error).message}. Run amem doctor to diagnose.`
       : `[amem] brief 失败，已跳过：${(e as Error).message}。运行 amem doctor 排查。`;
     return { out: { error: msg }, text: hookOutput(format, msg, event) };
-  }
-}
-
-/**
- * PreCompact hook (Claude: its stdout becomes instructions for the compaction summary). Silent when this agent wrote to
- * amem recently (scoped to the current project or its platforms when detected); otherwise asks the summary to carry a to-do. Fail-open.
- */
-async function runNudge(v: Values): Promise<{ out: unknown; text: string }> {
-  try {
-    const raw = v.hook ? await readStdinQuick() : '';
-    const info = raw ? hookInputInfo(raw) : {};
-    const cwd = v.cwd ?? info.cwd ?? process.cwd();
-    // an independent worker is told not to write; asking it to would contradict that
-    if (independentAt(process.cwd(), process.env) || independentAt(cwd, process.env))
-      return { out: { wrote: false, independent: true, event: v.event ?? 'pre-compact' }, text: '' };
-    const cfg = loadConfig({ vault: v.vault, host: v.host, agent: v.agent, lang: v.lang as Lang | undefined });
-    const hours = Number(v['window-hours'] ?? 4);
-    const win = Number.isFinite(hours) && hours > 0 ? hours : 4;
-    const since = Date.now() - win * 3_600_000;
-    const all = await scanAll(cfg);
-    let proj = await resolveProject(cfg, cwd, process.env, all);
-    if (!proj.projectId && info.sessionId) {
-      const sticky = await lookupSessionProject(cfg.cache, info.sessionId);
-      if (sticky) {
-        const card = all.find((r) => r.meta.kind === 'project' && r.meta.status === 'active' && (r.meta.projects?.[0] ?? r.meta.id.slice(4)) === sticky);
-        proj = { projectId: sticky, source: 'session', card };
-      }
-    }
-    const platforms = (proj.card?.meta.platforms as string[] | undefined) ?? [];
-    // created only: updated also moves when another agent supersedes the record; project cards are metadata, not session notes
-    const inScope = (r: MemRecord) => r.meta.kind !== 'project' && (!proj.projectId || recordInScope(r, proj.projectId, platforms, cfg.host));
-    const wrote = all.some((r) => r.meta.source.agent === cfg.agent && inScope(r) && (Date.parse(r.meta.created) || 0) >= since);
-    const text = wrote
-      ? ''
-      : cfg.lang === 'en'
-        ? `Add one to-do item at the end of the summary: ${cfg.agent} has written nothing to amem in the last ${win} hours. After compaction, save conclusions that affect later work, user decisions and reusable lessons with amem_journal_add / amem_remember (a journal on the same task supersedes the previous one); ignore if none.`
-        : `在摘要末尾单列一条待办：${cfg.agent} 最近 ${win} 小时没有写入 amem。压缩后先判断影响后续工作的结论、用户决定和可复用经验；有则用 amem_journal_add / amem_remember 写入（同一任务的 journal 用 supersedes 取代上一条），没有则忽略这条待办。`;
-    return { out: { wrote, projectId: proj.projectId, event: v.event ?? 'pre-compact' }, text };
-  } catch {
-    return { out: { error: true }, text: '' };
-  }
-}
-
-/**
- * Prompt-submit hook (Claude/Codex UserPromptSubmit, agy PreInvocation): inject titles of records that clearly match
- * the user's message. Silent on no match, independent mode, or any error (fail-open).
- */
-async function runRecall(v: Values, promptArg?: string): Promise<{ out: unknown; text: string }> {
-  const format = (v.format ?? 'text') as Format;
-  try {
-    const info = v.hook ? hookInputInfo(await readStdinQuick()) : {};
-    // agy fires PreInvocation before every model call; only the first call of a turn carries a new user message
-    if (info.invocationNum) return { out: { skipped: 'invocation' }, text: hookOutput(format, '', 'UserPromptSubmit') };
-    const cwd = v.cwd ?? info.cwd ?? process.cwd();
-    if (independentAt(process.cwd(), process.env) || independentAt(cwd, process.env))
-      return { out: { skipped: 'independent' }, text: hookOutput(format, '', 'UserPromptSubmit') };
-    const cfg = loadConfig({ vault: v.vault, host: v.host, agent: v.agent ?? (format === 'text' ? undefined : format), lang: v.lang as Lang | undefined });
-    const r = await recall(cfg, { prompt: promptArg ?? info.prompt ?? '', cwd, sessionId: info.sessionId });
-    return { out: r, text: hookOutput(format, r.text, 'UserPromptSubmit') };
-  } catch (e) {
-    return { out: { error: (e as Error).message }, text: hookOutput(format, '', 'UserPromptSubmit') };
   }
 }
 

@@ -100,11 +100,11 @@ amem sync --dry-run
 
 ## 图谱检索与评测
 
-不需要启动 Obsidian。`amem` 从 Markdown 的 `related` 和正文 `[[链接]]` 构建双向图。正常检索先用 BM25 找候选，再用靠前结果的一跳关系重排；只有标题匹配完整查询词的弱候选才可能由关联补回。不会沿图递归扩散。`--expand` / `expand: true` 仅控制是否额外显示关联标题。独立模式、历史查询和内部查重不使用图谱加分。
+不需要启动 Obsidian。`amem` 从 Markdown 的 `related` 和正文 `[[链接]]` 构建双向图。检索只按 BM25 排序；`--expand` / `expand: true` 额外显示前 3 条的关联标题。
 
 - 有效关联沿 `superseded_by` 指向当前版本，反链同步解析；直接 `get` 旧 ID 仍能查看历史。`projects` 在读取时连接项目卡与成员（含 journal），不会向 Markdown 批量写链接，也不会把同项目所有记录视为相似。
-- 开场索引在置顶、作用域优先的前提下兼顾近期日志的显式关联、有效邻居、读取热度和时间，优先覆盖不同关联与标签主题。搜索曝光不增加热度，读取全文才计入。
-- `stats` 的 `nonEmptyRate` 只是返回非空结果的比例。用 `node scripts/eval-search.mjs <queries.json>` 评测，追加 `--no-graph` 对照仅词法检索。格式见 `test/fixtures/eval-sample.json`，请替换为本库 ID。正例按每条查询召回的目标比例求平均；`expected_ids: []` 单独统计应为空的查询；`forbidden_ids` 检查前 8 条。
+- 开场索引只列当前项目的知识（外加置顶的平台/主机条目），平台和主机知识靠检索获取；排序在置顶优先的前提下兼顾近期日志的显式关联、有效邻居、读取热度和时间，优先覆盖不同关联与标签主题。搜索曝光不增加热度，读取全文才计入。
+- `stats` 的 `nonEmptyRate` 只是返回非空结果的比例。用 `node scripts/eval-search.mjs <queries.json>` 评测。格式见 `test/fixtures/eval-sample.json`，请替换为本库 ID。正例按每条查询召回的目标比例求平均；`expected_ids: []` 单独统计应为空的查询；`forbidden_ids` 检查前 8 条。
 
 ## 静默整理与写入边界
 
@@ -130,7 +130,7 @@ amem sync --dry-run
 | 工具 | 说明 |
 |---|---|
 | `amem_brief` | 获取当前项目开场上下文 |
-| `amem_search` | 按关键词检索共享记忆，自动一跳图谱重排，支持按类型过滤、按项目加权与显示关联 |
+| `amem_search` | 按关键词检索共享记忆，支持按类型过滤、按项目加权与显示关联 |
 | `amem_get` | 按单个或批量 ID（最多 10 条）获取完整记录及双向关联 |
 | `amem_remember` | 写入 `preference` / `lesson` / `decision` / `fact`，自动检测疑似重复并返回近邻 |
 | `amem_update` | 编辑自己创建的活跃记录，或为任意记录补充 `related` 关联 |
@@ -139,13 +139,11 @@ amem sync --dry-run
 | `amem_journal_add` | 写入项目日志（必须传 `project`，取开场头部的项目 id；正文不超过 5 行；同一任务的后续进展用 `supersedes` 取代上一条） |
 | `amem_journal_show` | 查看项目日志（不传 `project` 时看各项目最新），支持按日期或日志 ID 定位前后条目 |
 
-### SessionStart / PreCompact Hook
+### SessionStart Hook
 
 - **开场注入**：`amem brief --format <claude|codex|agy|pi> --hook`（自动从 stdin 读取 `cwd` 或 `workspacePaths[0]`）；子代理加 `--subagent`，只给只读用法提示
 - MCP 服务进程的 cwd 不是 agent 的工作目录，所以 MCP 工具不从 cwd 推断项目：项目由调用方传入
 - **独立模式**：工作目录或上级目录有 `.amem-independent` 文件，或设置了环境变量 `AMEM_INDEPENDENT=1` 时，开场只注入偏好；检索只返回 fact、decision、preference，journal、lesson 与项目概览不可读，写入一律拒绝。CLI 同时校验进程 cwd 与 `--cwd`（防止 `--cwd` 绕过）并阻断 `init`；Pi 与 MCP 均识别 `AMEM_INDEPENDENT=1`（无开场 Hook 的宿主在独立模式下仍可调用强制独立版的 `amem_brief`）
-- **逐条回忆**：`amem recall --format <claude|codex|agy> --hook`，挂在 Claude/Codex 的 `UserPromptSubmit`、agy 的 `PreInvocation`（只在 `invocationNum` 为 0 时检索）；Pi 扩展内置。用用户原话检索 lesson、decision、fact、journal，只注入明显相关的至多 3 条标题，同一会话不重复；无命中、独立模式或出错时静默。Codex 改 `hooks.json` 后需在 Codex 里重新信任该 hook
-- **压缩前提醒**：`amem nudge --agent <name> --hook`（按当前项目、所属平台、当前主机与全局范围检查该 agent 近 4 小时是否写入过记忆，未写入则在摘要末尾追加待办）
 
 ## Vault 目录与数据模型
 

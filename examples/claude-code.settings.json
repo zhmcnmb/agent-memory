@@ -21,28 +21,6 @@
           }
         ]
       }
-    ],
-    "PreCompact": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "amem nudge --agent claude --hook",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "amem recall --format claude --hook",
-            "timeout": 5
-          }
-        ]
-      }
     ]
   },
   "mcpServers": {

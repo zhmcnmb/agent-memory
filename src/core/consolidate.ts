@@ -6,8 +6,7 @@ import { buildGraph } from './links.js';
 import { withLock } from './lock.js';
 import { isExpired, isoNow, isStale, today, type Kind, type MemRecord } from './model.js';
 import { sameVersion } from './records.js';
-import { readReinforce } from './reinforce.js';
-import { baseTokens, hasPolarityConflict, search } from './search.js';
+import { search } from './search.js';
 import { atomicWrite, parseJson, scanAll } from './vault.js';
 
 /** Like a persona refresh every N memories: unattended writes pile up, so an agent folds them together periodically. */
@@ -19,11 +18,8 @@ export const DEFAULT_KEEP_JOURNALS = 10;
 export const DEFAULT_JOURNAL_ARCHIVE_DAYS = 30;
 export const DEFAULT_EXPIRED_ARCHIVE_DAYS = 14;
 export const DEFAULT_INTERVAL_DAYS = 7;
-export const SKILL_PROMOTE_USES = 5;
 export const OVERVIEW_KNOWLEDGE_TRIGGER = 20;
 const OVERVIEW_STALE_NEW = 5;
-const CROSS_PROJECT_SIM = 0.55;
-const CROSS_PROJECT_MIN_TOKENS = 5;
 const MERGEABLE: Kind[] = ['preference', 'lesson', 'decision', 'fact'];
 
 const firstPara = (body: string, max: number) => {
@@ -197,110 +193,8 @@ export interface PromotionCandidate {
   id: string;
   kind: Kind;
   title: string;
-  action: 'promote_rules' | 'promote_global' | 'promote_skill';
+  action: 'promote_rules';
   reason: string;
-  ids?: string[];
-  projects?: string[];
-  uses?: number;
-}
-
-/**
- * Find project-scoped records expressing the same rule/lesson across >= 2 distinct projects
- * using rare-token prefix filtering (exact lower bound for Jaccard >= CROSS_PROJECT_SIM).
- */
-function crossProjectPromotions(live: MemRecord[], d0: string): PromotionCandidate[] {
-  const pool = live.filter(
-    (r) =>
-      !isExpired(r.meta, d0) &&
-      r.meta.scope === 'project' &&
-      r.meta.projects?.length === 1 &&
-      (r.meta.kind === 'lesson' || r.meta.kind === 'decision' || r.meta.kind === 'preference'),
-  );
-  if (pool.length < 2) return [];
-
-  const texts = pool.map((r) => `${r.meta.title}\n${firstPara(r.body, 300)}`);
-  const tokSets = texts.map((t) => [...new Set(baseTokens(t))]);
-  const df = new Map<string, number>();
-  for (const ts of tokSets) if (ts.length >= CROSS_PROJECT_MIN_TOKENS) for (const w of ts) df.set(w, (df.get(w) ?? 0) + 1);
-  const vocab = [...df.keys()].sort((a, b) => df.get(a)! - df.get(b)! || (a < b ? -1 : 1));
-  const rank = new Map(vocab.map((w, i) => [w, i]));
-  const ranked = tokSets.map((ts) => (ts.length >= CROSS_PROJECT_MIN_TOKENS ? ts.map((w) => rank.get(w)!).sort((a, b) => a - b) : []));
-
-  const up = pool.map((_, i) => i);
-  const root = (i: number): number => (up[i] === i ? i : (up[i] = root(up[i])));
-  const join = (i: number, j: number) => {
-    const ri = root(i), rj = root(j);
-    if (ri !== rj) up[rj] = ri;
-  };
-  const sameProj = (i: number, j: number) => pool[i].meta.projects![0] === pool[j].meta.projects![0];
-
-  // exact normalized title across different projects
-  const byTitle = new Map<string, number[]>();
-  for (let i = 0; i < pool.length; i++) {
-    const k = normCompact(pool[i].meta.title);
-    if (k.length < 4) continue;
-    const list = byTitle.get(k) ?? [];
-    for (const j of list) if (!sameProj(i, j) && !hasPolarityConflict(texts[i], texts[j])) join(i, j);
-    list.push(i);
-    byTitle.set(k, list);
-  }
-
-  // rare-token prefix filtering for Jaccard >= CROSS_PROJECT_SIM
-  const postings = new Map<number, number[]>();
-  for (let i = 0; i < pool.length; i++) {
-    const a = ranked[i];
-    if (!a.length) continue;
-    const pref = Math.min(a.length, a.length - Math.floor(CROSS_PROJECT_SIM * a.length) + 1);
-    const seen = new Set<number>();
-    for (let p = 0; p < pref; p++) {
-      const post = postings.get(a[p]);
-      if (post) {
-        for (const j of post) {
-          if (seen.has(j) || sameProj(i, j) || root(i) === root(j)) continue;
-          seen.add(j);
-          const b = ranked[j];
-          if (Math.min(a.length, b.length) < CROSS_PROJECT_SIM * Math.max(a.length, b.length)) continue;
-          let inter = 0, ia = 0, ib = 0;
-          while (ia < a.length && ib < b.length) {
-            if (a[ia] === b[ib]) (inter++, ia++, ib++);
-            else if (a[ia] < b[ib]) ia++;
-            else ib++;
-          }
-          const union = a.length + b.length - inter;
-          if (inter / union >= CROSS_PROJECT_SIM && !hasPolarityConflict(texts[i], texts[j])) join(i, j);
-        }
-        post.push(i);
-      } else {
-        postings.set(a[p], [i]);
-      }
-    }
-  }
-
-  const groups = new Map<number, MemRecord[]>();
-  for (let i = 0; i < pool.length; i++) {
-    const r = root(i);
-    const g = groups.get(r) ?? [];
-    g.push(pool[i]);
-    groups.set(r, g);
-  }
-  const out: PromotionCandidate[] = [];
-  for (const ms of groups.values()) {
-    const projects = [...new Set(ms.map((m) => m.meta.projects![0]))].sort();
-    if (projects.length < 2) continue;
-    // keep human-approved/pinned first as representative
-    ms.sort((a, b) => Number(isFixed(b)) - Number(isFixed(a)) || (Date.parse(b.meta.created) || 0) - (Date.parse(a.meta.created) || 0));
-    const rep = ms[0];
-    out.push({
-      id: rep.meta.id,
-      kind: rep.meta.kind,
-      title: rep.meta.title,
-      action: 'promote_global',
-      ids: ms.map((m) => m.meta.id),
-      projects,
-      reason: `similar across ${projects.length} projects (${projects.join(', ')}): consider merging to global/platform`,
-    });
-  }
-  return out;
 }
 
 /** Records added since the last consolidation, each with its likely duplicates, for an agent to merge with amem_supersede. */
@@ -329,7 +223,7 @@ export async function consolidationPlan(
   for (const r of additions) {
     const hits = await search(
       cfg as Config,
-      { text: `${r.meta.title}\n${firstPara(r.body, 300)}`, kinds: MERGEABLE, projectId: r.meta.projects?.[0], limit: 4, graph: false },
+      { text: `${r.meta.title}\n${firstPara(r.body, 300)}`, kinds: MERGEABLE, projectId: r.meta.projects?.[0], limit: 4 },
       pool,
     );
     items.push({
@@ -378,27 +272,7 @@ export async function consolidationPlan(
       promotionCandidates.push({ id: r.meta.id, kind: r.meta.kind, title: r.meta.title, action: 'promote_rules', reason: `global ${r.meta.kind} with ${deg} links` });
     }
   }
-  // 2) cross-project similar project records -> promote to global/platform
-  promotionCandidates.push(...crossProjectPromotions(live, d0));
-  // 3) frequently recalled lessons/decisions -> promote to skills/ or rules/
-  if (cfg.cache) {
-    const rein = await readReinforce(cfg.cache);
-    for (const r of live) {
-      if (isExpired(r.meta, d0) || (r.meta.kind !== 'lesson' && r.meta.kind !== 'decision')) continue;
-      const uses = rein[r.meta.id]?.uses ?? 0;
-      if (uses >= SKILL_PROMOTE_USES) {
-        promotionCandidates.push({
-          id: r.meta.id,
-          kind: r.meta.kind,
-          title: r.meta.title,
-          action: 'promote_skill',
-          uses,
-          reason: `recalled ${uses} times: consider extracting into skills/ or rules/`,
-        });
-      }
-    }
-  }
-  // 4) large projects whose project.md L1 overview is empty or stale (never overwrite pinned/human-approved or private cards)
+  // 2) large projects whose project.md L1 overview is empty or stale (never overwrite pinned/human-approved or private cards)
   const staleOverviews: StaleOverview[] = [];
   for (const card of all.filter((r) => r.meta.kind === 'project' && r.meta.status === 'active' && !r.meta.private && !isExpired(r.meta, d0) && !isFixed(r))) {
     const pid = card.meta.projects?.[0] ?? card.meta.id.slice(4);

@@ -100,11 +100,11 @@ amem sync --dry-run
 
 ## Graph retrieval and evaluation
 
-Obsidian need not be running. `amem` reads `related` and prose `[[wikilinks]]` in both directions. Normal search reranks BM25 candidates using one hop from strong hits. A weak match can re-enter only with a whole query term in its title and a direct link. `--expand` / `expand: true` only displays extra linked titles. Independent workers, historical searches and internal similarity checks do not use graph boosts.
+Obsidian need not be running. `amem` reads `related` and prose `[[wikilinks]]` in both directions. Search ranks by BM25 only; `--expand` / `expand: true` adds the linked titles of the top three hits.
 
 - Live edges and backlinks follow `superseded_by`; `get` by an old ID still reads its history. `projects` connects project cards to members, including journals, at read time. Membership does not imply similarity or modify the Markdown.
-- Within pin and scope tiers the brief considers recent journal links, visible neighbors, read frequency and recency, prioritizing distinct linked topics and tags. Opening a record reinforces it; merely appearing in search does not.
-- `stats` reports `nonEmptyRate`, not recall. Run `node scripts/eval-search.mjs <queries.json>` with and without `--no-graph` to compare with lexical retrieval. Replace the example IDs in `test/fixtures/eval-sample.json` with your own. Recall averages the fraction of expected IDs found per positive query; `expected_ids: []` tests abstention separately. Forbidden IDs are checked across the top eight.
+- The brief index lists only the current project's knowledge (plus pinned platform/host records); platform and host knowledge comes through search. Pinned records first, then the brief considers recent journal links, visible neighbors, read frequency and recency, prioritizing distinct linked topics and tags. Opening a record reinforces it; merely appearing in search does not.
+- `stats` reports `nonEmptyRate`, not recall. Run `node scripts/eval-search.mjs <queries.json>` to evaluate retrieval. Replace the example IDs in `test/fixtures/eval-sample.json` with your own. Recall averages the fraction of expected IDs found per positive query; `expected_ids: []` tests abstention separately. Forbidden IDs are checked across the top eight.
 
 ## Unattended consolidation and write boundaries
 
@@ -130,7 +130,7 @@ Hosts with a session-start hook (`claude`, `codex`, `agy`, `pi`) automatically h
 | Tool | Description |
 |---|---|
 | `amem_brief` | Return session-start context for a working directory |
-| `amem_search` | Search with automatic one-hop graph reranking, kind filters, project weighting and optional linked titles |
+| `amem_search` | BM25 search with kind filters, project weighting and optional linked titles |
 | `amem_get` | Fetch full record(s) (up to 10 IDs) with bidirectional links |
 | `amem_remember` | Write a `preference`, `lesson`, `decision`, or `fact` with duplicate detection and neighbors |
 | `amem_update` | Edit your own active record, or append `related` links to any record |
@@ -139,13 +139,11 @@ Hosts with a session-start hook (`claude`, `codex`, `agy`, `pi`) automatically h
 | `amem_journal_add` | Append a project journal entry (`project` required, the id from the brief header; ≤5 lines; follow-up progress on the same task passes `supersedes`) |
 | `amem_journal_show` | Show project journal entries (latest across projects without `project`), optionally centered around a date or journal ID |
 
-### Session-start / PreCompact hooks
+### Session-start hooks
 
 - **Brief**: `amem brief --format <claude|codex|agy|pi> --hook` (reads `cwd` or `workspacePaths[0]` from stdin); subagents add `--subagent` for a read-only header and no rules sync
 - The MCP server's cwd is not the agent's workspace, so MCP tools never infer the project from it: callers pass `project`
 - **Independent mode**: when the working directory or a parent holds `.amem-independent`, or `AMEM_INDEPENDENT=1` is set, the brief injects preferences only; search returns facts, decisions and preferences only; journals, lessons and project overviews are unreadable; writes are refused. CLI checks both `process.cwd()` and `--cwd` (preventing `--cwd` bypass) and blocks `init`; Pi and MCP honor `AMEM_INDEPENDENT=1` (unhooked MCP hosts retain an independent-only `amem_brief`)
-- **Per-prompt recall**: `amem recall --format <claude|codex|agy> --hook` on Claude/Codex `UserPromptSubmit` and agy `PreInvocation` (searches only when `invocationNum` is 0); built into the Pi extension. Searches lessons, decisions, facts and journals with the user's own words and injects at most 3 clearly matching titles, each once per session; silent on no match, independent mode or error. After editing Codex `hooks.json`, re-trust the hook in Codex
-- **Before compaction**: `amem nudge --agent <name> --hook` adds a to-do to the summary when that agent wrote nothing in the last 4 hours (matching the project, its platforms, host, or global scope)
 
 ## Vault Layout
 

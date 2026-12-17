@@ -79,7 +79,13 @@ describe('topic_key & scope validation', () => {
     expect(oldReloaded.meta.status).toBe('superseded');
     expect(oldReloaded.meta.superseded_by).toBe(v2.meta.id);
     const rein = await readReinforce(cfg.cache);
-    expect(rein[v2.meta.id]?.uses).toBeGreaterThanOrEqual(1);
+    expect(rein[v2.meta.id]?.days.length).toBeGreaterThanOrEqual(1);
+
+    // unstated confidence keeps the weakest predecessor's; an explicit one wins
+    const guess = await remember(cfg, { kind: 'lesson', title: '推测的串口超时原因', body: '可能是线缆。', confidence: 'inferred' });
+    const kept = await supersede(cfg, [guess.meta.id], { title: '串口超时原因', body: '线缆与波特率。', force: true });
+    expect(kept.meta.confidence).toBe('inferred');
+    expect((await supersede(cfg, [kept.meta.id], { title: '串口超时根因', body: '实测是波特率。', confidence: 'verified', force: true })).meta.confidence).toBe('verified');
 
     // supersede() inherits topic_key; update() can clear it with null
     const v3 = await supersede(cfg, [v2.meta.id], { title: 'Camera05 再调阈值', body: '下限 0.036。', verified_at: '2026-12-16' });

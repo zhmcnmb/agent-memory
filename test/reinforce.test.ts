@@ -51,8 +51,8 @@ describe('scan cache, half-life reinforcement, and activity stats', () => {
     await reinforceIds(cfg.cache, [a.meta.id], 'Asia/Taipei', { nowMs: now - 2 * dayMs });
     await reinforceIds(cfg.cache, [a.meta.id], 'Asia/Taipei', { nowMs: now });
     const r1 = (await readReinforce(cfg.cache))[a.meta.id];
-    expect(r1.uses).toBe(3);
     expect(r1.days).toHaveLength(3);
+    expect(r1.lastAt).toBe(now);
 
     // 30-day half-life: recent 3-day reinforced > fresh (1.0) > ancient untouched (~0.015)
     const sHot = strengthOf(r1, a.meta.created, now);
@@ -61,15 +61,14 @@ describe('scan cache, half-life reinforcement, and activity stats', () => {
     expect(sHot).toBeGreaterThan(sFresh);
     expect(sFresh).toBeGreaterThan(sOld * 10);
 
-    // supersede passes reinforcement days and uses onto replacement
+    // supersede passes reinforcement days onto replacement
     const b = await supersede(cfg, [a.meta.id], { title: '升级规则 A+', body: '新版详情 A+。', force: true });
     const rNew = (await readReinforce(cfg.cache))[b.meta.id];
-    expect(rNew.uses).toBe(3);
     expect(rNew.days.length).toBeGreaterThanOrEqual(3);
 
     // explicit passOnReinforce merges multiple sources cleanly
     await passOnReinforce(cfg.cache, 'les_DEST', [a.meta.id, b.meta.id], 'Asia/Taipei', now);
-    expect((await readReinforce(cfg.cache)).les_DEST.uses).toBe(6);
+    expect((await readReinforce(cfg.cache)).les_DEST.days).toEqual(rNew.days);
   });
 
   it('does not lose concurrent stats, direct reads or inherited reinforcement', async () => {
@@ -83,10 +82,10 @@ describe('scan cache, half-life reinforcement, and activity stats', () => {
     ]);
     expect((await getStats(cfg)).searches).toBe(ids.length);
     const counts = await readReinforce(cfg.cache);
-    for (const id of [...ids, 'old', 'replacement']) expect(counts[id]?.uses).toBe(1);
+    for (const id of [...ids, 'old', 'replacement']) expect(counts[id]?.days).toHaveLength(1);
   });
 
-  it('stats tracks created/updated/cleaned/nonempty rate, backfills old files, and never overwrites corrupt stats.json', async () => {
+  it('stats tracks created/updated/cleaned/nonempty rate and never overwrites corrupt stats.json', async () => {
     const cfg = setup('claude');
     const a = await remember(cfg, { kind: 'lesson', title: '统计记录一', body: '正文一。' });
     await update(cfg, a.meta.id, { body: '正文一改。' });

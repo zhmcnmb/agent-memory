@@ -27,8 +27,8 @@ const strs = { type: 'array', items: { type: 'string' } } as const;
 const DATA_KINDS = ['preference', 'lesson', 'decision', 'fact'];
 
 // Tool schemas sit in every session's context: keep descriptions short; field docs live once, in amem_remember.
+// new records derive scope from projects/platforms; only update/supersede may set it explicitly
 const recordFields = {
-  scope: { type: 'string', enum: ['global', 'project', 'platform'] },
   projects: strs,
   platforms: { ...strs, description: 'windows, linux, python…' },
   confidence: { type: 'string', enum: ['verified', 'inferred'] },
@@ -36,13 +36,16 @@ const recordFields = {
   valid_until: { type: ['string', 'null'], description: 'YYYY-MM-DD last valid day, only if it surely expires; null clears' },
   topic_key: { type: ['string', 'null'], description: 'stable key for evolving topics (e.g. camera05/thresholds); writing again auto-supersedes previous active entry' },
   related: { ...strs, description: 'ids of records that belong with this one' },
-  evidence: { ...strs, description: 'file:line, URL, report path' },
+  evidence: { ...strs, description: 'project-relative path:line or URL; no local absolute paths' },
   tags: strs,
 };
 // same names without the docs (update/supersede say "Fields as amem_remember")
-const bare = Object.fromEntries(
-  Object.entries(recordFields).map(([k, v]) => [k, 'enum' in v ? { type: v.type, enum: v.enum } : { type: v.type, ...('items' in v && { items: v.items }) }]),
-);
+const bare = {
+  scope: { type: 'string', enum: ['global', 'project', 'platform'] },
+  ...Object.fromEntries(
+    Object.entries(recordFields).map(([k, v]) => [k, 'enum' in v ? { type: v.type, enum: v.enum } : { type: v.type, ...('items' in v && { items: v.items }) }]),
+  ),
+};
 const KIND_ENUM = { type: 'array', items: { type: 'string', enum: [...DATA_KINDS, 'journal'] } };
 
 export const TOOLS = [
@@ -50,7 +53,7 @@ export const TOOLS = [
   {
     name: 'amem_search',
     description: 'Search shared memory before debugging, changing conventions, on unfamiliar modules or errors, when changing direction, or when the user mentions earlier work. Query with the task\'s own words (Chinese as the user said it) plus module/tool names; if nothing relevant comes back, rephrase once.',
-    inputSchema: { type: 'object', properties: { query: str, kinds: KIND_ENUM, project: { ...str, description: 'boost this project (id from the brief header)' }, limit: { type: 'integer' }, expand: { type: 'boolean', description: 'show links for the top 3; graph ranking is automatic' } }, required: ['query'] },
+    inputSchema: { type: 'object', properties: { query: str, kinds: KIND_ENUM, project: { ...str, description: 'boost this project (id from the brief header)' }, limit: { type: 'integer' }, expand: { type: 'boolean', description: 'show links for the top 3' } }, required: ['query'] },
   },
   { name: 'amem_get', description: 'Full records with links. id or ids (≤10).', inputSchema: { type: 'object', properties: { id: str, ids: { ...strs, maxItems: 10 } } } },
   {
@@ -76,11 +79,11 @@ export const TOOLS = [
   {
     name: 'amem_journal_add',
     description: 'Project journal entry when a result affects later work, the user decides something (incl. scope or permission limits), or work is handed over; not for one-off tasks. Title one sentence; body ≤5 lines 做了/决定/下一步/证据; no commit hashes or sync/commit logs. Further progress on the same task: pass supersedes or reuse topic_key instead of adding a parallel entry.',
-    inputSchema: { type: 'object', properties: { project: { ...str, description: 'project id from the brief header' }, title: str, body: str, supersedes: { ...strs, description: 'journal ids this entry replaces' }, topic_key: str }, required: ['project', 'title', 'body'] },
+    inputSchema: { type: 'object', properties: { project: { ...str, description: "the task's actual project (brief header id is the default; a superseding entry keeps the old entry's project)" }, title: str, body: str, supersedes: { ...strs, description: 'journal ids this entry replaces' }, topic_key: str }, required: ['project', 'title', 'body'] },
   },
   {
     name: 'amem_journal_show',
-    description: 'Journal entries, newest first; around = date or journal id to see that point. Without project: latest across projects.',
+    description: 'Journal entries, newest first, with author; around = date or journal id to see that point. Without project: latest across projects. Use it first when asked to continue another agent\'s or earlier work.',
     inputSchema: { type: 'object', properties: { project: str, limit: { type: 'integer' }, around: str } },
   },
 ];
@@ -178,7 +181,7 @@ export async function callTool(cfg: Config, name: string, a: Args, mode: CallMod
       const kinds = arr(a, 'kinds') as Kind[] | undefined;
       const projectId = s(a, 'project');
       const all = await scanAll(cfg, { readOnlyCache: mode.independent === true });
-      const hits = await search(cfg, { text: need(a, 'query'), kinds, projectId, limit: posLimit(a.limit, 8), graph: !mode.independent, expand: bool(a, 'expand') === true }, all);
+      const hits = await search(cfg, { text: need(a, 'query'), kinds, projectId, limit: posLimit(a.limit, 8), expand: bool(a, 'expand') === true }, all);
       if (!mode.independent) {
         await recordStat(cfg.cache, { searches: 1, ...(hits.length > 0 && { found: 1, recalled: hits.length }) }, cfg.timezone);
       }
@@ -231,10 +234,10 @@ export async function callTool(cfg: Config, name: string, a: Args, mode: CallMod
     case 'amem_remember': {
       const kind = need(a, 'kind');
       if (!DATA_KINDS.includes(kind)) fail(`kind must be one of ${DATA_KINDS.join('|')} (journal: amem_journal_add)`);
-      const r = await remember(cfg, { kind: kind as Kind, title: need(a, 'title'), body: need(a, 'body'), ...fields(a), supersedes: arr(a, 'supersedes'), force: bool(a, 'force') === true });
+      const r = await remember(cfg, { kind: kind as Kind, title: need(a, 'title'), body: need(a, 'body'), ...fields(a), scope: undefined, supersedes: arr(a, 'supersedes'), force: bool(a, 'force') === true });
       const all = await scanAll(cfg);
       const selfText = `${r.meta.title}\n${r.body}`;
-      const near = await search(cfg, { text: selfText, kinds: DATA_KINDS as Kind[], projectId: r.meta.projects?.[0], limit: 6, graph: false }, all);
+      const near = await search(cfg, { text: selfText, kinds: DATA_KINDS as Kind[], projectId: r.meta.projects?.[0], limit: 6 }, all);
       const linked = new Set([r.meta.id, ...(r.meta.supersedes ?? []), ...(arr(a, 'related') ?? [])]);
       const byId = new Map(all.map((x) => [x.meta.id, x]));
       const neighbors = near

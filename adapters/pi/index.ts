@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import { maybeSpawnAutoConsolidate } from '../../dist/core/auto_consolidate.js';
 import { brief } from '../../dist/core/brief.js';
 import { loadConfig } from '../../dist/core/config.js';
-import { recall } from '../../dist/core/recall.js';
 import { syncAll } from '../../dist/core/sync.js';
 import { independentAt, INDEPENDENT_TOOLS } from '../../dist/core/independent.js';
 import { callTool, toText, TOOLS } from '../../dist/mcp/server.js';
@@ -15,7 +14,6 @@ import { callTool, toText, TOOLS } from '../../dist/mcp/server.js';
 export default function (pi: any) {
   let snapshot: string | null = null;
   let sessionProjectId: string | null = null;
-  const recalled = new Set<string>();
   const cfg = () => loadConfig({ agent: 'pi' });
   // Pi runs in the session's cwd, so the marker or AMEM_INDEPENDENT decides once: independent sessions see read-only background tools and never sync
   const independent = independentAt(process.cwd(), process.env);
@@ -50,19 +48,8 @@ export default function (pi: any) {
     }
   });
 
-  pi.on('before_agent_start', async (event: { systemPrompt: string; messageType?: string; prompt?: string }) => {
-    const systemPrompt = snapshot ? `${event.systemPrompt}\n\n${snapshot}` : undefined;
-    // per-turn recall goes in a hidden message, not the system prompt, so the prompt prefix stays cacheable
-    let content = '';
-    if (!independent && event.messageType === 'user' && event.prompt) {
-      try {
-        content = (await recall(cfg(), { prompt: event.prompt, cwd: process.cwd(), seen: recalled })).text;
-      } catch {
-        // fail-open: a bad config must not cost this turn its brief snapshot
-      }
-    }
-    if (!systemPrompt && !content) return;
-    return { ...(systemPrompt && { systemPrompt }), ...(content && { message: { customType: 'amem-recall', content, display: false } }) };
+  pi.on('before_agent_start', async (event: { systemPrompt: string }) => {
+    if (snapshot) return { systemPrompt: `${event.systemPrompt}\n\n${snapshot}` };
   });
 
   for (const t of TOOLS.filter((t) => (independent ? INDEPENDENT_TOOLS.has(t.name) : t.name !== 'amem_brief'))) {

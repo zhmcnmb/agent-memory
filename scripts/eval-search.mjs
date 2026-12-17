@@ -9,16 +9,15 @@ import { scanAll } from '../dist/core/vault.js';
 
 const { values, positionals: [queryFile] } = parseArgs({
   allowPositionals: true,
-  options: { vault: { type: 'string' }, json: { type: 'boolean' }, 'no-graph': { type: 'boolean' } },
+  options: { vault: { type: 'string' }, json: { type: 'boolean' } },
 });
 if (!queryFile) {
-  console.error('Usage: node scripts/eval-search.mjs <queries.json> [--vault DIR] [--no-graph] [--json]');
+  console.error('Usage: node scripts/eval-search.mjs <queries.json> [--vault DIR] [--json]');
   process.exit(1);
 }
 const cases = JSON.parse(readFileSync(queryFile, 'utf8').replace(/^\uFEFF/, ''));
 const cfg = loadConfig({ vault: values.vault });
 const all = await scanAll(cfg, { readOnlyCache: true });
-const graph = !values['no-graph'];
 const rows = [];
 const misses = [];
 for (const c of cases) {
@@ -26,7 +25,7 @@ for (const c of cases) {
   const expected = new Set(c.expected_ids);
   const forbidden = new Set(c.forbidden_ids ?? []);
   const t0 = performance.now();
-  const hits = await search(cfg, { text: c.query, projectId: c.project, kinds: c.kinds, limit: 8, graph }, all);
+  const hits = await search(cfg, { text: c.query, projectId: c.project, kinds: c.kinds, limit: 8 }, all);
   const ms = performance.now() - t0;
   const ids = hits.map((h) => h.id);
   const rank = ids.findIndex((id) => expected.has(id)) + 1;
@@ -53,7 +52,7 @@ function metrics(group) {
 }
 const times = rows.map((r) => r.ms).sort((a, b) => a - b);
 const report = {
-  vault: cfg.vault, records: all.length, graph, queries: cases.length, ...metrics(rows),
+  vault: cfg.vault, records: all.length, queries: cases.length, ...metrics(rows),
   avgMs: mean(rows, 'ms'), p95Ms: Number((times[Math.ceil(times.length * 0.95) - 1] ?? 0).toFixed(2)),
   byCategory: Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.category)).map(([k, group]) => [k, metrics(group)])),
   misses,
@@ -65,7 +64,7 @@ const describe = (m) => [
 ].filter(Boolean).join(' | ');
 if (values.json) console.log(JSON.stringify(report, null, 2));
 else {
-  console.log(`amem search eval | queries=${report.queries} | vault_records=${report.records} | graph=${graph}`);
+  console.log(`amem search eval | queries=${report.queries} | vault_records=${report.records}`);
   console.log(`  ${describe(report)}`);
   console.log(`  Latency: avg ${report.avgMs} ms | p95 ${report.p95Ms} ms`);
   for (const [k, m] of Object.entries(report.byCategory)) console.log(`  [${k}] ${describe(m)}`);

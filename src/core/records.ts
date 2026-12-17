@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Config } from './config.js';
 import { linkTarget, stem } from './links.js';
 import { withLock } from './lock.js';
-import { assertSafeSegment, assertTransition, isExpired, isoNow, newId, recordPath, today, validate, type Confidence, type Kind, type Meta, type MemRecord, type Scope, type Status } from './model.js';
+import { assertSafeSegment, assertTransition, CONFIDENCE, isExpired, isoNow, newId, recordPath, today, validate, type Confidence, type Kind, type Meta, type MemRecord, type Scope, type Status } from './model.js';
 import { scan } from './redact.js';
 import { passOnReinforce } from './reinforce.js';
 import { hasPolarityConflict, search, similarity } from './search.js';
@@ -215,6 +215,9 @@ export async function remember(cfg: Config, i: RememberInput, expected: MemRecor
       // Applies to explicit supersedes and topic_key alike. Only an explicit null clears a deadline.
       const expiry = old.meta.valid_until;
       if (i.valid_until === undefined && expiry && (!meta.valid_until || expiry < meta.valid_until)) meta.valid_until = expiry;
+      // unstated confidence keeps the weakest predecessor's, so a rewrite cannot promote a guess to verified
+      const was = old.meta.confidence;
+      if (i.confidence === undefined && was && CONFIDENCE.indexOf(was) > CONFIDENCE.indexOf(meta.confidence ?? 'verified')) meta.confidence = was;
     }
     try {
       await atomicWrite(resolveInVault(cfg.vault, rel), serialize(meta, body), { exclusive: true });
@@ -332,7 +335,7 @@ export async function findDuplicates(cfg: Config, meta: Pick<Meta, 'kind' | 'tit
       if (normTitle(r.meta.title) === wantTitle) seen.set(r.meta.id, { id: r.meta.id, title: r.meta.title, similarity: 1 });
     }
   }
-  for (const h of await search(cfg, { text, kinds: KNOWLEDGE_KINDS, projectId: meta.projects?.[0], limit: 4, graph: false }, all)) {
+  for (const h of await search(cfg, { text, kinds: KNOWLEDGE_KINDS, projectId: meta.projects?.[0], limit: 4 }, all)) {
     if (meta.supersedes?.includes(h.id) || seen.has(h.id)) continue;
     const r = all.find((x) => x.meta.id === h.id)!;
     const other = `${r.meta.title}\n${r.body}`;

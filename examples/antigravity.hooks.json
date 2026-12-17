@@ -7,13 +7,6 @@
         "command": "amem brief --format agy --hook",
         "timeout": 10
       }
-    ],
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "amem recall --format agy --hook",
-        "timeout": 5
-      }
     ]
   }
 }

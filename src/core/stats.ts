@@ -39,7 +39,7 @@ export interface StatsReport {
   found: number;
   recalled: number;
   nonEmptyRate: number | null;
-  days: (DayStats & { day: string; recorded: boolean; backfilled?: boolean })[];
+  days: (DayStats & { day: string; recorded: boolean })[];
 }
 
 const statsPath = (cacheDir: string) => path.join(cacheDir, 'stats.json');
@@ -98,7 +98,7 @@ export async function recordStat(cacheDir: string, delta: DayStats, tz?: string,
   }, { name: 'stats' }).catch(() => {});
 }
 
-/** Aggregate daily stats for the last `windowDays` (1..400), backfilling `created` from vault files before `since`. */
+/** Aggregate this host's daily stats for the last `windowDays` (1..400); days before `since` were not recorded and stay empty. */
 export async function getStats(
   cfg: Pick<Config, 'vault' | 'cache' | 'timezone'>,
   windowDays = 7,
@@ -109,17 +109,7 @@ export async function getStats(
   const recs = all ?? (await scanAll(cfg));
   const s = (await readStatsFile(cfg.cache)) ?? { version: 1, since: '', days: {} };
 
-  const backfilled: Record<string, Record<string, number>> = {};
-  let active = 0;
-  for (const r of recs) {
-    if (r.meta.kind === 'project') continue;
-    if (r.meta.status === 'active') active++;
-    const d = r.meta.created.slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
-    backfilled[d] ??= {};
-    const ag = r.meta.source.agent || 'unknown';
-    backfilled[d][ag] = (backfilled[d][ag] ?? 0) + 1;
-  }
+  const active = recs.filter((r) => r.meta.kind !== 'project' && r.meta.status === 'active').length;
 
   const days: StatsReport['days'] = [];
   const createdByAgent: Record<string, number> = {};
@@ -128,12 +118,7 @@ export async function getStats(
     const day = today(cfg.timezone, new Date(nowMs - i * 86_400_000));
     const recorded = !!s.since && day >= s.since;
     const entry: StatsReport['days'][number] = { day, recorded };
-    if (recorded) {
-      if (s.days[day]) addDayStats(entry, s.days[day]);
-    } else if (backfilled[day]) {
-      entry.backfilled = true;
-      entry.created = { ...backfilled[day] };
-    }
+    if (recorded && s.days[day]) addDayStats(entry, s.days[day]);
     if (entry.created) {
       for (const [ag, c] of Object.entries(entry.created)) {
         createdByAgent[ag] = (createdByAgent[ag] ?? 0) + c;
@@ -179,7 +164,7 @@ export function renderStats(rep: StatsReport): string {
     .filter((d) => d.created || d.updated || d.cleaned || d.searches)
     .map((d) => {
       const c = d.created ? Object.values(d.created).reduce((a, b) => a + b, 0) : 0;
-      return `  ${d.day}  +${c} created  ~${d.updated ?? 0} upd  -${d.cleaned ?? 0} clean  ${d.searches ? `search ${d.found ?? 0}/${d.searches}` : ''}${d.backfilled ? ' (backfilled)' : ''}`.trimEnd();
+      return `  ${d.day}  +${c} created  ~${d.updated ?? 0} upd  -${d.cleaned ?? 0} clean  ${d.searches ? `search ${d.found ?? 0}/${d.searches}` : ''}`.trimEnd();
     });
   return [...head, ...rows].join('\n');
 }

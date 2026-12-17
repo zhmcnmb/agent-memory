@@ -9,7 +9,7 @@ import { buildGraph } from '../src/core/links.js';
 import type { MemRecord, Meta } from '../src/core/model.js';
 import { readReinforce } from '../src/core/reinforce.js';
 import { callTool, TOOLS } from '../src/mcp/server.js';
-import { remember, update } from '../src/core/records.js';
+import { get, remember, update } from '../src/core/records.js';
 import { search } from '../src/core/search.js';
 
 function setup(agent = 'codex'): Config {
@@ -26,7 +26,7 @@ function note(id: string, title: string, extra: Partial<Meta> = {}, body = ''): 
 }
 
 describe('graph, expiry, lint', () => {
-  it('reranks before limit via one visible hop; never replaces the seed, chains votes, or creates a match from nothing', async () => {
+  it('ranks lexically; expand only lists linked titles of the top hits', async () => {
     const cfg = setup();
     const a = note('les_seed', 'quartz startup timeout', {}, 'See [[les_old]].');
     const old = note('les_old', 'previous', { status: 'superseded', superseded_by: 'les_b' });
@@ -35,27 +35,12 @@ describe('graph, expiry, lint', () => {
     const d = note('les_d', 'unrelated memo', { related: ['[[les_seed]]'] });
     const all = [a, old, c, b, d];
     const q = { text: 'quartz startup timeout', limit: 2 };
-    const lexical = await search(cfg, { ...q, graph: false }, all);
     const ranked = await search(cfg, q, all);
-    expect(lexical.map((h) => h.id)).toEqual(['les_seed', 'les_c']);
-    expect(ranked.map((h) => h.id)).toEqual(['les_seed', 'les_b']);
-    expect(ranked[0].score).toBe(lexical[0].score);
-    expect(ranked[1].score).toBeGreaterThan(lexical[1].score);
+    expect(ranked.map((h) => h.id)).toEqual(['les_seed', 'les_c']);
     const expanded = await search(cfg, { ...q, expand: true }, all);
     expect(expanded.map((h) => h.id)).toEqual(ranked.map((h) => h.id));
-    expect(expanded[0].linked?.map((e) => e.id)).toEqual(['les_d']);
+    expect(expanded[0].linked?.map((e) => e.id)).toEqual(['les_b', 'les_d']);
     expect(await search(cfg, { text: 'neutrino resonance' }, all)).toEqual([]);
-  });
-
-  it('recovers only directly corroborated whole terms, not unrelated, filtered, or second-hop records', async () => {
-    const cfg = setup();
-    const a = note('les_seed', 'quartz startup timeout', { related: ['[[les_b]]', '[[les_other]]', '[[dec_c]]'] });
-    const b = note('les_b', 'diagnostics', { related: ['[[les_more]]'] });
-    const all = [a, b, note('les_other', 'unrelated'), note('les_more', 'repair'), note('dec_c', 'repair', { kind: 'decision' })];
-    const q = { text: 'quartz startup timeout diagnostics repair', kinds: ['lesson'] as Meta['kind'][] };
-    expect((await search(cfg, { ...q, graph: false }, all)).map((h) => h.id)).toEqual(['les_seed']);
-    expect((await search(cfg, q, all)).map((h) => h.id)).toEqual(['les_seed', 'les_b']);
-    expect((await search(cfg, { ...q, kinds: ['decision'] }, all))).toEqual([]);
   });
 
   it('keeps raw history but resolves live forward/back links through chains, skipping cycles and hidden edges', () => {
@@ -81,7 +66,7 @@ describe('graph, expiry, lint', () => {
     await callTool(cfg, 'amem_search', { query: '配置文件先校验格式' });
     expect(await readReinforce(cfg.cache)).toEqual({});
     const got = (await callTool(cfg, 'amem_get', { ids: [a.meta.id, b.meta.id, 'les_NOPE'] })) as any[];
-    expect((await readReinforce(cfg.cache))[a.meta.id].uses).toBe(1);
+    expect((await readReinforce(cfg.cache))[a.meta.id].days).toHaveLength(1);
     expect(got[0].links.backlinks).toMatchObject([{ id: b.meta.id, via: 'related' }]);
     expect(got[1].links.related).toMatchObject([{ id: a.meta.id }]);
     expect(got[2]).toEqual({ id: 'les_NOPE', error: 'not_found' });
@@ -101,6 +86,9 @@ describe('graph, expiry, lint', () => {
     expect(((await callTool(cfg, 'amem_get', { id: b.meta.id })) as any).links.related.map((e: any) => e.id)).toContain(card.meta.id);
     await expect(update(other, a.meta.id, { title: 'x' })).rejects.toThrow(/written by codex/);
     expect(TOOLS.find((t) => t.name === 'amem_get')).toMatchObject({ annotations: { readOnlyHint: true } });
+    // remember derives scope from the lists; a stray scope cannot contradict them
+    const plat = (await callTool(cfg, 'amem_remember', { kind: 'lesson', title: 'Windows 批处理换行', body: 'CRLF 结尾。', scope: 'global', platforms: ['windows'], force: true })) as any;
+    expect((await get(cfg, plat.id)).meta).toMatchObject({ scope: 'platform', platforms: ['windows'] });
 
     const j: string[] = [];
     for (const t of ['一', '二', '三', '四', '五', '六']) j.push((await callTool(cfg, 'amem_journal_add', { project: 'demo-app', title: `第${t}条`, body: 'x' }) as any).id);
@@ -113,7 +101,7 @@ describe('graph, expiry, lint', () => {
     const bg = (await callTool(cfg, 'amem_search', { query: '第一条', kinds: ['journal', 'fact'] }, ind)) as any;
     expect(typeof bg === 'string' || bg.every((h: any) => h.kind === 'fact')).toBe(true);
     const project = await callTool(cfg, 'amem_get', { id: card.meta.id }) as any;
-    expect(project.links.backlinks.filter((e: any) => e.via === 'project')).toHaveLength(6);
+    expect(project.links.backlinks.filter((e: any) => e.via === 'project')).toHaveLength(0);
     expect(around).toContain('第一条');
     expect(around).not.toContain('第六条');
   });

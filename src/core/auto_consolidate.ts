@@ -615,10 +615,6 @@ export async function autoConsolidate(cfg: Config, opts: AutoConsolidateOptions 
 
     const writes: { op: string; target: () => string; sources: MemRecord[]; apply: () => Promise<MemRecord> }[] = [];
     const linksById = new Map<string, Set<string>>();
-    const lowestConfidence = (recs: MemRecord[]) =>
-      recs.some((r) => r.meta.confidence === 'unverified') ? 'unverified' as const
-        : recs.some((r) => r.meta.confidence === 'inferred') ? 'inferred' as const
-          : undefined;
 
     for (const { act, allowed } of actions) {
       if (!act || typeof act !== 'object' || typeof act.op !== 'string') continue;
@@ -656,13 +652,11 @@ export async function autoConsolidate(cfg: Config, opts: AutoConsolidateOptions 
               skipped.push({ op: 'merge', target: oldIds.join(','), reason: 'cannot auto-merge temporary (valid_until) and permanent records' });
               continue;
             }
-            const confidence = lowestConfidence(sources);
             const target = oldIds.join(',');
             writes.push({ op: act.op, target: () => target, sources,
               apply: () => supersede(agentCfg, oldIds, {
                 title: act.title, body: act.body, force: true,
                 projects: first.projects, platforms: first.platforms, hosts: first.hosts, agents: first.agents,
-                ...(confidence && { confidence }),
               }, sources),
             });
             break;
@@ -724,7 +718,6 @@ export async function autoConsolidate(cfg: Config, opts: AutoConsolidateOptions 
               apply: () => supersede(agentCfg, [act.id], {
                 title: act.title?.trim() || rec.meta.title, body: nextBody, force: true,
                 projects: rec.meta.projects, platforms: rec.meta.platforms, hosts: rec.meta.hosts, agents: rec.meta.agents,
-                ...(rec.meta.confidence && { confidence: rec.meta.confidence }),
               }, [rec]),
             });
             break;
