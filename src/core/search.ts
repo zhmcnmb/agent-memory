@@ -165,6 +165,9 @@ export interface Hit {
 
 const CONF: Record<string, number> = { verified: 1, inferred: 0.75, unverified: 0.5 };
 const K1 = 1.2, B = 0.75;
+// Recent journals carry handoff state. Capped so a better topic match still wins: +20% when new, fading to 0 at 30 days.
+const JOURNAL_RECENT_BOOST = 0.2, JOURNAL_RECENT_DAYS = 30;
+const DAY_MS = 86_400_000;
 
 /** project id → its searchable names: the id, its parts (Alpha-LED → alpha, led) and the card's aliases (阿尔法) */
 function projectNames(pool: MemRecord[]): Map<string, string> {
@@ -291,6 +294,10 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
     if (qClauses.length >= 2 && qStrong.length >= 5 && strongMatched < 2 && matched < 2) continue;
     s *= CONF[m.confidence ?? 'verified'] ?? 1;
     if (m.status === 'proposed') s *= 0.5;
+    if (m.kind === 'journal') {
+      const fresh = 1 - (Date.now() - Date.parse(m.created)) / DAY_MS / JOURNAL_RECENT_DAYS;
+      if (fresh > 0) s *= 1 + JOURNAL_RECENT_BOOST * Math.min(1, fresh);
+    }
     if (mentioned.size) {
       if (m.projects?.some((p) => mentioned.has(p))) s *= 1.6;
     } else if (q.projectId && m.projects?.includes(q.projectId)) {

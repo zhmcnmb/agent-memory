@@ -100,7 +100,7 @@ amem sync --dry-run
 
 ## Graph retrieval and evaluation
 
-Obsidian need not be running. `amem` reads `related` and prose `[[wikilinks]]` in both directions. Search ranks by BM25 only; `--expand` / `expand: true` adds the linked titles of the top three hits.
+Obsidian need not be running. `amem` reads `related` and prose `[[wikilinks]]` in both directions. Search ranks by BM25, and journals from the last 30 days get up to 20% extra (full when new, zero at 30 days) so the latest progress leads a handoff search; `--expand` / `expand: true` adds the linked titles of the top three hits.
 
 - Live edges and backlinks follow `superseded_by`; `get` by an old ID still reads its history. `projects` connects project cards to members, including journals, at read time. Membership does not imply similarity or modify the Markdown.
 - The brief index lists only the current project's knowledge (plus pinned platform/host records); platform and host knowledge comes through search. Pinned records first, then the brief considers recent journal links, visible neighbors, read frequency and recency, prioritizing distinct linked topics and tags. Opening a record reinforces it; merely appearing in search does not.
