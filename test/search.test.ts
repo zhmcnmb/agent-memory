@@ -101,4 +101,16 @@ describe('search', () => {
     expect((await search(cfg, { text: 'Alpha 参数命名 规范', projectId: 'Beta-App' }))[0].id).toBe(alpha.meta.id);
     expect((await search(cfg, { text: '阿尔法 参数命名 规范', projectId: 'Beta-App' }))[0].id).toBe(alpha.meta.id);
   });
+
+  it('finds the current record by the topic words of the records it replaced, but never through a private one', async () => {
+    const cfg = setup();
+    const plan = await remember(cfg, { kind: 'journal', title: 'PvZ 性能方案待确认', body: '- 做了：写方案', projects: ['games'] });
+    const mid = await remember(cfg, { kind: 'journal', title: '统一引擎上线', body: '- 做了：切换', projects: ['games'], supersedes: [plan.meta.id] });
+    const tip = await remember(cfg, { kind: 'journal', title: '草皮与图标修复完成', body: '- 做了：修贴图', projects: ['games'], supersedes: [mid.meta.id] });
+    expect((await search(cfg, { text: 'PvZ 性能方案' })).map((h) => h.id)).toEqual([tip.meta.id]);
+
+    const secret = await remember(cfg, { kind: 'fact', title: '薪资表 位置', body: '略', verified_at: '2026-12-15', private: true });
+    await remember(cfg, { kind: 'fact', title: '文档目录说明', body: '见共享盘', verified_at: '2026-12-15', supersedes: [secret.meta.id], force: true, byHuman: true });
+    expect(await search(cfg, { text: '薪资表' })).toEqual([]);
+  });
 });

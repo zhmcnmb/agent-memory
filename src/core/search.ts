@@ -168,6 +168,8 @@ const K1 = 1.2, B = 0.75;
 // Recent journals carry handoff state. Capped so a better topic match still wins: +20% when new, fading to 0 at 30 days.
 const JOURNAL_RECENT_BOOST = 0.2, JOURNAL_RECENT_DAYS = 30;
 const DAY_MS = 86_400_000;
+// A replacement's title often names only the last step; the titles it replaced keep the topic findable.
+const CHAIN_TITLES = 8;
 
 /** project id → its searchable names: the id, its parts (Alpha-LED → alpha, led) and the card's aliases (阿尔法) */
 function projectNames(pool: MemRecord[]): Map<string, string> {
@@ -203,11 +205,23 @@ function mentionedProjects(queryText: string, pool: MemRecord[]): Set<string> {
   return exact.size ? exact : byPart;
 }
 
-function docText(r: MemRecord, names: Map<string, string>): string {
+/** Titles of the records `r` replaced, nearest first; private ones neither show nor lead further back. */
+function chainTitles(r: MemRecord, byId: Map<string, MemRecord>): string {
+  const chain = new Set<MemRecord>([r]);
+  for (const x of chain) {
+    for (const id of x.meta.supersedes ?? []) {
+      const old = byId.get(id);
+      if (old && !old.meta.private && chain.size <= CHAIN_TITLES) chain.add(old);
+    }
+  }
+  return [...chain].slice(1).map((x) => x.meta.title).join(' ');
+}
+
+function docText(r: MemRecord, names: Map<string, string>, byId: Map<string, MemRecord>): string {
   const m = r.meta;
   // title weighs 3x, tags/applies_to 2x; project names once, so "阿尔法 阈值" finds Alpha-LED records that never say 阿尔法
   const head = [m.title, m.title, m.title, ...(m.tags ?? []), ...(m.tags ?? []), m.applies_to ?? '', m.applies_to ?? '', ...(m.projects ?? []).map((p) => names.get(p) ?? [p, ...p.split(/[-_]/)].join(' '))].join(' ');
-  return `${head} ${m.private ? '' : r.body}`;
+  return `${head} ${chainTitles(r, byId)} ${m.private ? '' : r.body}`;
 }
 
 function snippet(r: MemRecord, qTokens: Set<string>): string {
@@ -239,8 +253,9 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
   const cards = pool.filter((r) => r.meta.kind === 'project' && !r.meta.private && !isExpired(r.meta, d0));
   const names = projectNames(cards);
   const mentioned = mentionedProjects(q.text, cards);
+  const byId = new Map(pool.map((r) => [r.meta.id, r]));
   const docs = records.map((r) => {
-    const toks = tokenize(docText(r, names));
+    const toks = tokenize(docText(r, names, byId));
     const tf = new Map<string, number>();
     for (const t of toks) tf.set(t, (tf.get(t) ?? 0) + 1);
     return { r, tf, len: toks.length };

@@ -18,11 +18,21 @@ if (!queryFile) {
 const cases = JSON.parse(readFileSync(queryFile, 'utf8').replace(/^\uFEFF/, ''));
 const cfg = loadConfig({ vault: values.vault });
 const all = await scanAll(cfg, { readOnlyCache: true });
+const byId = new Map(all.map((r) => [r.meta.id, r]));
+/** Follow the replacement chain, so a case stays valid after its target record is superseded. */
+function current(id) {
+  const seen = new Set();
+  while (byId.get(id)?.meta.superseded_by && !seen.has(id)) {
+    seen.add(id);
+    id = byId.get(id).meta.superseded_by;
+  }
+  return id;
+}
 const rows = [];
 const misses = [];
 for (const c of cases) {
   if (!Array.isArray(c.expected_ids)) throw new Error(`missing expected_ids for ${c.query}`);
-  const expected = new Set(c.expected_ids);
+  const expected = new Set(c.expected_ids.map(current));
   const forbidden = new Set(c.forbidden_ids ?? []);
   const t0 = performance.now();
   const hits = await search(cfg, { text: c.query, projectId: c.project, kinds: c.kinds, limit: 8 }, all);

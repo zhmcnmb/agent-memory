@@ -100,11 +100,11 @@ amem sync --dry-run
 
 ## 图谱检索与评测
 
-不需要启动 Obsidian。`amem` 从 Markdown 的 `related` 和正文 `[[链接]]` 构建双向图。检索按 BM25 排序，近 30 天的 journal 另加最多 20% 的分（新写的加满，30 天降到 0），让交接时最新进展排在前面；`--expand` / `expand: true` 额外显示前 3 条的关联标题。
+不需要启动 Obsidian。`amem` 从 Markdown 的 `related` 和正文 `[[链接]]` 构建双向图。检索按 BM25 排序，近 30 天的 journal 另加最多 20% 的分（新写的加满，30 天降到 0），让交接时最新进展排在前面；记录的检索文本还包含它取代过的最近 8 条记录的标题（私密的除外），所以用旧主题词也能找到当前版本；`--expand` / `expand: true` 额外显示前 3 条的关联标题。
 
 - 有效关联沿 `superseded_by` 指向当前版本，反链同步解析；直接 `get` 旧 ID 仍能查看历史。`projects` 在读取时连接项目卡与成员（含 journal），不会向 Markdown 批量写链接，也不会把同项目所有记录视为相似。
 - 开场索引只列当前项目的知识（外加置顶的平台/主机条目），平台和主机知识靠检索获取；排序在置顶优先的前提下兼顾近期日志的显式关联、有效邻居、读取热度和时间，优先覆盖不同关联与标签主题。搜索曝光不增加热度，读取全文才计入。
-- `stats` 的 `nonEmptyRate` 只是返回非空结果的比例。用 `node scripts/eval-search.mjs <queries.json>` 评测。格式见 `test/fixtures/eval-sample.json`，请替换为本库 ID。正例按每条查询召回的目标比例求平均；`expected_ids: []` 单独统计应为空的查询；`forbidden_ids` 检查前 8 条。
+- `stats` 的 `nonEmptyRate` 只是返回非空结果的比例。用 `node scripts/eval-search.mjs <queries.json>` 评测。格式见 `test/fixtures/eval-sample.json`，请替换为本库 ID。正例按每条查询召回的目标比例求平均；目标被取代后自动按当前版本计算；`expected_ids: []` 单独统计应为空的查询；`forbidden_ids` 检查前 8 条。
 
 ## 静默整理与写入边界
 
