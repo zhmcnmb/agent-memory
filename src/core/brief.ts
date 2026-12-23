@@ -139,10 +139,11 @@ function capJournalBody(body: string, suffix: string): string {
   return `${head}\n${suffix}`;
 }
 
-function formatOverview(body: string): string {
-  const lines = body.trim().split('\n').filter((l) => l.trim()).slice(0, OVERVIEW_MAX_LINES);
-  const text = lines.join('\n');
-  return text.length > OVERVIEW_MAX_CHARS ? text.slice(0, OVERVIEW_MAX_CHARS - 1).trimEnd() + '…' : text;
+function formatOverview(body: string, suffix: string): string {
+  const lines = body.trim().split('\n').filter((l) => l.trim());
+  const text = lines.slice(0, OVERVIEW_MAX_LINES).join('\n');
+  if (lines.length <= OVERVIEW_MAX_LINES && text.length <= OVERVIEW_MAX_CHARS) return text;
+  return text.slice(0, OVERVIEW_MAX_CHARS - suffix.length).trimEnd() + suffix;
 }
 
 export async function brief(cfg: Config, ctx: SessionContext): Promise<BriefPayload> {
@@ -231,7 +232,7 @@ export async function brief(cfg: Config, ctx: SessionContext): Promise<BriefPayl
   const t = COPY[cfg.lang === 'en' ? 'en' : 'zh'];
   const known = live.filter((r) => r.meta.kind === 'project').map((r) => r.meta.projects?.[0] ?? r.meta.id.slice(4));
   // independent workers get the preferences only: journal, project overview and memory index carry earlier conclusions
-  const overview = !independent && pid && proj.card ? formatOverview(proj.card.body) : '';
+  const overview = !independent && pid && proj.card ? formatOverview(proj.card.body, t.truncJournal(proj.card.meta.id)) : '';
   if (independent) journal = [];
   const head = independent ? t.indHead(pid, cfg.host, ctx.agent) : ctx.subagent ? t.subHead(pid, cfg.host, ctx.agent) : t.head(pid, proj.source, cfg.host, ctx.agent, known);
   const due: Due = independent || ctx.subagent ? { due: false, reasons: [], since: null, added: 0, globalPrefChars: 0 } : await consolidationDue(cfg, all);

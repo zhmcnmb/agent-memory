@@ -155,7 +155,7 @@ export async function maybeSpawnAutoConsolidate(
   }, { name: 'auto-spawn', timeoutMs: 300 }).catch(() => false);
 }
 
-function spawnWithStdin(
+export function spawnWithStdin(
   bin: string,
   args: string[],
   stdinText: string,
@@ -180,7 +180,9 @@ function spawnWithStdin(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      child.kill();
+      // on Windows kill() ends only the cmd.exe wrapper; the model under it would keep running and spending quota
+      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => child.kill());
+      else child.kill();
       reject(new Error(`model runner timed out after ${Math.round(timeoutMs / 1000)}s`));
     }, timeoutMs);
     child.stdout.setEncoding('utf8');

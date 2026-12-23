@@ -14,6 +14,7 @@ import { addJournal, journalEntries, renderJournal } from '../core/journal.js';
 import { today, type Kind, type MemRecord } from '../core/model.js';
 import { BACKGROUND_KINDS, backgroundKinds, backgroundView, independentAt, INDEPENDENT_TOOLS } from '../core/independent.js';
 import { buildGraph } from '../core/links.js';
+import { maintain } from '../core/maintain.js';
 import { resolveCanonicalProject } from '../core/project.js';
 import { AmemError, get, remember, supersede, update, type Patch } from '../core/records.js';
 import { reinforceIds } from '../core/reinforce.js';
@@ -271,7 +272,9 @@ export async function callTool(cfg: Config, name: string, a: Args, mode: CallMod
       return { id: r.meta.id, status: r.meta.status, supersedes: r.meta.supersedes };
     }
     case 'amem_consolidate':
-      return bool(a, 'done') === true ? { consolidated_at: await markConsolidated(cfg) } : consolidationPlan(cfg);
+      if (bool(a, 'done') !== true) return consolidationPlan(cfg);
+      await maintain(cfg); // archivable records keep consolidation due; without a background provider nothing else clears them
+      return { consolidated_at: await markConsolidated(cfg) };
     case 'amem_journal_add': {
       const all = await scanAll(cfg);
       const rawProject = need(a, 'project');

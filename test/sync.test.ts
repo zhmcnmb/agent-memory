@@ -56,6 +56,14 @@ describe('sync', () => {
     expect(r.unchanged).toBe(3); // the healthy rule and skills still sync
   });
 
+  it('keeps the baseline when the vault is missing, so a later one-sided edit is not a conflict', async () => {
+    const { cfg, vault, target } = setup();
+    await syncAll(cfg);
+    await expect(syncAll({ ...cfg, vault: `${vault}-gone` })).rejects.toThrow(/ENOENT/);
+    writeFileSync(target, '# 规则\n- 二\n');
+    expect(await syncAll(cfg)).toMatchObject({ adopted: ['rules/agents.md'], conflicts: [] });
+  });
+
   it('normalizes BOM/CRLF for text skills without false adopt or conflict', async () => {
     const { cfg, vault, home } = setup();
     const nativeSkill = path.join(home, 'skills/demo/SKILL.md');

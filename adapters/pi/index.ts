@@ -28,8 +28,8 @@ export default function (pi: any) {
       if (s.conflicts.length)
         extraHints.push(
           en
-            ? `[amem] personal rules/skills changed on both sides (skipped): ${s.conflicts.join('; ')}. Run amem sync --prefer vault|target.`
-            : `[amem] 个人规则/技能两边都改过，未同步：${s.conflicts.join('；')}。运行 amem sync --prefer vault|target 处理。`,
+            ? `[amem] personal rules/skills changed on both sides (skipped): ${s.conflicts.join('; ')}. Ask the user which side to keep, then run amem sync --prefer vault|target.`
+            : `[amem] 个人规则/技能两边都改过，未同步：${s.conflicts.join('；')}。告诉用户，由用户选保留哪边后运行 amem sync --prefer vault|target。`,
         );
       if (s.errors.length && !/lock busy/.test(s.errors.join()))
         extraHints.push(

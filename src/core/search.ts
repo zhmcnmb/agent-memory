@@ -138,7 +138,7 @@ export interface Query {
   text: string;
   kinds?: Kind[];
   projectId?: string | null;
-  /** include superseded/archived/private bodies; default false */
+  /** include superseded, expired and private records; default false. `_archive/` is never searched (get by id still reads it) */
   all?: boolean;
   limit?: number;
   /** attach the linked records (1 hop, both directions) of the top 3 hits */

@@ -135,6 +135,7 @@ export async function syncAll(
   cfg: Config,
   { dryRun = false, prefer, lockTimeoutMs = 10_000 }: { dryRun?: boolean; prefer?: Prefer; lockTimeoutMs?: number } = {},
 ): Promise<SyncResult> {
+  await fs.access(cfg.vault); // a missing vault is not "every rule was deleted": that would wipe the baseline below
   // own lock: a busy vault writer must not hold up a session start
   return withLock(cfg.cache, async () => {
     const res: SyncResult = { written: [], adopted: [], conflicts: [], stale: [], errors: [], unchanged: 0 };

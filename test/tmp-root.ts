@@ -6,5 +6,6 @@ import path from 'node:path';
 export default function setup() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'amem-test-'));
   process.env.TMPDIR = process.env.TEMP = process.env.TMP = dir;
+  process.env.AMEM_CACHE = path.join(dir, 'cache'); // a CLI spawned by a test must never touch the user's real cache
   return () => rmSync(dir, { recursive: true, force: true });
 }

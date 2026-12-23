@@ -364,7 +364,10 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
       return { out: r, text: [...sec('write', r.written), ...sec('adopt', r.adopted), ...sec('CONFLICT', r.conflicts), ...sec('stale', r.stale), ...sec('ERROR', r.errors), `unchanged ${r.unchanged}`].join('\n') };
     }
     case 'consolidate': {
-      if (v.done) return { out: { consolidated_at: await markConsolidated(cfg) } };
+      if (v.done) {
+        await maintain(cfg, { gitSnapshot: v['no-git'] ? false : undefined });
+        return { out: { consolidated_at: await markConsolidated(cfg) } };
+      }
       if (v.auto) {
         const res = await autoConsolidate(cfg, {
           dryRun: v['dry-run'] === true,

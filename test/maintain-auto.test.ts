@@ -1,8 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   autoConsolidate,
   buildProviderCommand,
@@ -11,6 +11,7 @@ import {
   maybeSpawnAutoConsolidate,
   readAutoConsolidateState,
   readAutoConsolidateWarning,
+  spawnWithStdin,
 } from '../src/core/auto_consolidate.js';
 import { brief } from '../src/core/brief.js';
 import { loadConfig, type Config } from '../src/core/config.js';
@@ -22,6 +23,7 @@ import { validate } from '../src/core/model.js';
 import { get, remember, supersede, update } from '../src/core/records.js';
 import { readReinforce, reinforceIds } from '../src/core/reinforce.js';
 import { readRecord, resolveInVault, serialize } from '../src/core/vault.js';
+import { callTool } from '../src/mcp/server.js';
 
 function setup(extra: Partial<Config> = {}): Config {
   const root = mkdtempSync(path.join(os.tmpdir(), 'amem-auto-'));
@@ -593,6 +595,25 @@ describe('autoConsolidate with custom model', () => {
       ),
     ).rejects.toThrow(/exited 2: early-exit-reason/);
   });
+
+  it('done=true archives what made consolidation due, so the next session is not asked again', async () => {
+    const cfg = setup({ consolidate: { keepJournals: 1, gitSnapshot: false } }); // no provider: the agent consolidates in session
+    for (const day of ['01', '02']) await remember(cfg, { kind: 'journal', title: `旧进展 ${day}`, body: '- 做了：略', projects: ['P'], created: `2001-01-${day}T12:00:00+08:00` });
+    await markConsolidated(cfg);
+    expect((await consolidationDue(cfg)).due).toBe(true);
+    await callTool(cfg, 'amem_consolidate', { done: true });
+    expect(await consolidationDue(cfg)).toMatchObject({ due: false, reasons: [] });
+  });
+
+  it('stops the model itself on timeout, not only the cmd.exe wrapper it runs under on Windows', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'amem-kill-'));
+    const script = path.join(dir, 'model.js'), pidFile = path.join(dir, 'pid');
+    writeFileSync(script, `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 20000);`);
+    const [bin, args] = process.platform === 'win32' ? ['cmd.exe', ['/d', '/c', 'node', script]] : [process.execPath, [script]];
+    await expect(spawnWithStdin(bin as string, args as string[], 'x', 3000, process.env)).rejects.toThrow(/timed out/);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 4000 });
+  }, 15_000);
 
   it('records failure state fail-open and surfaces warning in brief; config loads consolidate env overrides and rejects unsafe agy provider', async () => {
     const cfg = setup({ consolidate: { provider: 'openai', model: 'gpt-4o-mini', gitSnapshot: false } });

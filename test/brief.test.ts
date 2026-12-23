@@ -115,6 +115,15 @@ describe('brief', () => {
     expect(hookInputInfo('{"conversationId":"c"}')).toMatchObject({ sessionId: 'c' });
   });
 
+  it('says where to read the rest when the project overview is cut by lines or by length', async () => {
+    for (const [body, cut] of [[Array(9).fill('- 要点').join('\n'), true], ['字'.repeat(500), true], ['- 短概览', false]] as const) {
+      const cfg = setup();
+      await remember(cfg, { kind: 'project', title: 'P', body, byHuman: true });
+      const { text } = await brief(cfg, { agent: 'claude', cwd: '/nowhere', env: { AMEM_PROJECT: 'P' } });
+      expect(text.includes('（全文 amem_get prj_P）')).toBe(cut);
+    }
+  });
+
   it('CLI fails open with a valid envelope and exit 0', () => {
     const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../dist/cli/main.js');
     const r = spawnSync(process.execPath, [cli, 'brief', '--format', 'agy', '--hook'], {

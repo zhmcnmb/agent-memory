@@ -76,6 +76,27 @@ describe('Pi adapter', () => {
     }
   });
 
+  it('asks the user to pick a side when rules conflict', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'amem-pi-'));
+    const vault = path.join(root, 'vault'), target = path.join(root, 'AGENTS.md');
+    mkdirSync(path.join(vault, 'rules'), { recursive: true });
+    writeFileSync(path.join(vault, 'rules', 'r.md'), `---\ntargets: { host-a: '${target.replaceAll('\\', '/')}' }\n---\n甲\n`);
+    writeFileSync(target, '乙\n');
+    try {
+      vi.stubEnv('AMEM_CONFIG', path.join(root, 'none.json'));
+      vi.stubEnv('AMEM_CACHE', path.join(root, 'cache'));
+      vi.stubEnv('AMEM_VAULT', vault);
+      vi.stubEnv('AMEM_HOST', 'host-a');
+      const pi = makeMockPi();
+      piExtension(pi.api);
+      await pi.emit('session_start');
+      const { systemPrompt } = await pi.emit('before_agent_start', { systemPrompt: 'BASE' });
+      expect(systemPrompt).toContain('由用户选保留哪边');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('runs due maintenance through the detached CLI only for a normal Pi session', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'amem-pi-'));
     const cfg = { vault: path.join(root, 'vault'), cache: path.join(root, 'cache'), host: 'host-a', agent: 'pi', file: null };
