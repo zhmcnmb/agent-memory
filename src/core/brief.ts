@@ -16,8 +16,8 @@ export type Format = 'text' | 'claude' | 'codex' | 'agy' | 'pi';
 export const BUDGET: Record<string, number> = { codex: 4500, claude: 8000, agy: 8000, pi: 8000 };
 
 const JOURNAL_BRIEF_BODY_MAX = 420;
-const OVERVIEW_MAX_CHARS = 400;
-const OVERVIEW_MAX_LINES = 8;
+export const OVERVIEW_MAX_CHARS = 400;
+export const OVERVIEW_MAX_LINES = 8;
 const SESSION_TTL_MS = 24 * 3_600_000;
 
 export interface SessionContext {

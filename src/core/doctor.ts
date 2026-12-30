@@ -1,7 +1,13 @@
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isAutoConsolidateEnabled, readAutoConsolidateState } from './auto_consolidate.js';
+import {
+  isAutoConsolidateEnabled,
+  MAX_CONSECUTIVE_ERRORS,
+  readAutoConsolidateState,
+  type AutoConsolidateState,
+} from './auto_consolidate.js';
+import { brief, BUDGET } from './brief.js';
 import { configCandidates, loadConfig, type Config } from './config.js';
 import { lint } from './lint.js';
 import { resolveProject } from './project.js';
@@ -112,11 +118,25 @@ export async function doctor(
     const lastAuto = readAutoConsolidateState(cfg.cache);
     const c = cfg.consolidate;
     const modeDesc = c?.provider ? `${c.provider}/${c.model ?? 'default'} (${autoOn ? 'auto-bg' : 'manual'})` : 'session-silent (no custom model)';
-    const lastDesc = lastAuto ? `; last=${lastAuto.status} at ${lastAuto.lastAttemptAt.slice(0, 16)}${lastAuto.error ? ` (${lastAuto.error.slice(0, 80)})` : ''}` : '';
+    const consecErrors = lastAuto?.consecutiveErrors ?? (lastAuto?.status === 'error' ? 1 : 0);
+    const errDesc = consecErrors > 0
+      ? `; consecutiveErrors=${consecErrors}${consecErrors >= MAX_CONSECUTIVE_ERRORS ? ' (paused; run amem consolidate --auto to reset)' : ''}`
+      : '';
+    const lastDesc = lastAuto
+      ? `; last=${lastAuto.status} at ${lastAuto.lastAttemptAt.slice(0, 16)}${lastAuto.error ? ` (${lastAuto.error.slice(0, 80)})` : ''}${errDesc}${summarizeAppliedActions(lastAuto.appliedActions)}`
+      : '';
     checks.push({
       name: 'consolidate',
-      status: lastAuto?.status === 'error' ? 'warn' : 'ok',
+      status: lastAuto?.status === 'error' || consecErrors > 0 ? 'warn' : 'ok',
       detail: `${modeDesc}${lastDesc}`,
+    });
+
+    const codexBrief = await brief(cfg, { agent: 'codex', cwd, maxChars: BUDGET.codex, env, subagent: false });
+    const cutHard = codexBrief.stats.cut.some((x) => x.startsWith('index:') || x.startsWith('pref:'));
+    checks.push({
+      name: 'brief',
+      status: cutHard ? 'warn' : 'ok',
+      detail: `codex ${codexBrief.stats.chars}/${codexBrief.stats.budget} chars (pref=${codexBrief.stats.pref}, journal=${codexBrief.stats.journal}, index=${codexBrief.stats.index}, cut=${codexBrief.stats.cut.join(',') || 'none'})`,
     });
   }
 
@@ -125,6 +145,16 @@ export async function doctor(
     checks,
     config: { file: cfg.file, vault: cfg.vault, cache: cfg.cache, host: cfg.host, lang: cfg.lang ?? 'zh' },
   };
+}
+
+function summarizeAppliedActions(actions?: AutoConsolidateState['appliedActions']): string {
+  if (!actions?.length) return '';
+  const counts = new Map<string, number>();
+  for (const a of actions) counts.set(a.op, (counts.get(a.op) ?? 0) + 1);
+  const byOp = [...counts.entries()].map(([op, n]) => `${n} ${op}`).join(', ');
+  const refs = actions.slice(0, 3).map((a) => a.resultId ?? a.target);
+  const tail = actions.length > 3 ? `, +${actions.length - 3}` : '';
+  return `; last applied: ${byOp} [${refs.join(', ')}${tail}]`;
 }
 
 /** Source checkout only: hooks and MCP run dist/, so a src file without a newer dist twin means edits never took effect. */

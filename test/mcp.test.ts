@@ -104,6 +104,29 @@ describe('amem-mcp over stdio', () => {
     expect(jCase.json).toMatchObject({ project: 'Alpha-LED', resolved_from: 'alpha-led' });
     expect(jCase.json.recent_same_project[0].id).toBe(jAlias.json.id);
 
+    // M8: 7d recent_same_project window (includes 3d-old, excludes 10d-old, caps at 3, omitted when topic_key auto-supersedes)
+    const nowMs = Date.now();
+    const isoOffset = (daysAgo: number) => new Date(nowMs - daysAgo * 86_400_000).toISOString();
+    const j10d = await coreRemember(cfgObj, { kind: 'journal', title: '十天前进展', body: '- 做了：旧', projects: ['Win7D'], created: isoOffset(10) });
+    const j3d = await coreRemember(cfgObj, { kind: 'journal', title: '三天前进展', body: '- 做了：三日', projects: ['Win7D'], created: isoOffset(3) });
+    const j2d = await coreRemember(cfgObj, { kind: 'journal', title: '两天前进展', body: '- 做了：二日', projects: ['Win7D'], created: isoOffset(2) });
+    const j1d = await coreRemember(cfgObj, { kind: 'journal', title: '一天前进展', body: '- 做了：一日', projects: ['Win7D'], created: isoOffset(1) });
+    const j0d = await coreRemember(cfgObj, { kind: 'journal', title: '半天前进展', body: '- 做了：半日', projects: ['Win7D'], created: isoOffset(0.5), topic_key: 'task/a' });
+    const jCheck7d = await call('amem_journal_add', { project: 'Win7D', title: '今日新增', body: '- 做了：今日' });
+    expect(jCheck7d.json.recent_same_project).toHaveLength(3);
+    expect(jCheck7d.json.recent_same_project.map((x: any) => x.id)).toEqual([j0d.meta.id, j1d.meta.id, j2d.meta.id]);
+    expect(jCheck7d.json.recent_same_project.some((x: any) => x.id === j10d.meta.id)).toBe(false);
+    // standalone 3d-old journal (outside 24h, inside 7d) is surfaced
+    const jSolo3d = await coreRemember(cfgObj, { kind: 'journal', title: '三日前单条', body: '- 做了：三日', projects: ['Solo7D'], created: isoOffset(3) });
+    await coreRemember(cfgObj, { kind: 'journal', title: '九日前单条', body: '- 做了：九日', projects: ['Solo7D'], created: isoOffset(9) });
+    const jSoloAdd = await call('amem_journal_add', { project: 'Solo7D', title: '新进展', body: '- 做了：新' });
+    expect(jSoloAdd.json.recent_same_project).toEqual([{ id: jSolo3d.meta.id, title: '三日前单条' }]);
+    expect(j3d.meta.id).toBeTruthy();
+    // topic_key auto-supersede omits recent_same_project
+    const jTopicRep = await call('amem_journal_add', { project: 'Win7D', title: '同主题续接', body: '- 做了：续接', topic_key: 'task/a' });
+    expect(jTopicRep.json.supersedes).toEqual([j0d.meta.id]);
+    expect(jTopicRep.json.recent_same_project).toBeUndefined();
+
     // rejecting supersede on project card via MCP
     const prjSup = await call('amem_supersede', { old_id: 'prj_Alpha-LED', title: 'Hack', body: 'x', projects: ['Hack'] });
     expect(prjSup.isError).toBe(true);

@@ -18,6 +18,9 @@ describe('search', () => {
     expect(tokenize('sub_server.py Camera08 amem_journal_add parseConfigHeader')).toEqual(
       expect.arrayContaining(['sub_server.py', 'sub_server', 'sub', 'server', 'py', 'camera08', 'camera', '08', 'amem_journal_add', 'journal_add', 'journal', 'add', 'parseconfigheader', 'parse', 'config', 'header']),
     );
+    expect(tokenize('aliapi/gpt-6.2-sol PyQt5/Python3.10 Views/MainWindow.xaml.cs')).toEqual(
+      expect.arrayContaining(['aliapi/gpt-6.2-sol', 'aliapi', 'gpt-6.2-sol', 'pyqt5/python3.10', 'pyqt5', 'python3.10', 'views/mainwindow.xaml.cs', 'mainwindow.xaml.cs']),
+    );
   });
 
   it('finds non-contiguous Chinese, compound identifiers, ranks title matches, filters status and kind', async () => {
@@ -112,5 +115,162 @@ describe('search', () => {
     const secret = await remember(cfg, { kind: 'fact', title: '薪资表 位置', body: '略', verified_at: '2026-12-15', private: true });
     await remember(cfg, { kind: 'fact', title: '文档目录说明', body: '见共享盘', verified_at: '2026-12-15', supersedes: [secret.meta.id], force: true, byHuman: true });
     expect(await search(cfg, { text: '薪资表' })).toEqual([]);
+  });
+
+  it('rejects irrelevant unspaced Chinese and bilingual queries while preserving short and conversational recall', async () => {
+    const cfg = setup();
+    // Realistic multi-topic vault records containing common terms that trigger incidental collisions
+    const probe = await remember(cfg, {
+      kind: 'lesson',
+      title: '05–08 无料预检探针回归与停机开关',
+      body: '四路探针回归覆盖 ON/OFF 切换与空盘帧排查，确认无料直接放行。',
+      projects: ['Vision-A'],
+    });
+    await remember(cfg, {
+      kind: 'lesson',
+      title: '模型导出生命周期与匹配返回规范',
+      body: '导出前校验生命周期，无结果时按标准匹配返回空值并记录排查日志。',
+      projects: ['Vision-A'],
+    });
+    await remember(cfg, {
+      kind: 'lesson',
+      title: '小游戏开发避坑：禁止拷重框架源码',
+      body: '外部小游戏先核协议与重依赖，重框架（如 p5.js、React）禁止拷源码、只提炼规则原生重写；前端动作统一调用接口并核查座位表重算逻辑，触屏禁用误触事件。',
+      projects: ['Games'],
+    });
+    await remember(cfg, {
+      kind: 'lesson',
+      title: 'ORT CUDA 默认开 TF32 严格对照失败',
+      body: 'CUDA EP 默认 use_tf32=1 会导致严格对照失败，缓存循环可复现。',
+      projects: ['Vision-A'],
+    });
+    await remember(cfg, {
+      kind: 'fact',
+      title: '记录图谱 related 链接与缓存口径',
+      body: '通过 related 字段维护记录图谱，记录 cache 目录位置并说明统计口径是实测还是推算，避免重复发在线稿。',
+      verified_at: '2026-12-20',
+    });
+    const mutagen = await remember(cfg, {
+      kind: 'fact',
+      title: 'Mutagen 同步冲突与双网卡排查',
+      body: '热重载与双网卡重连时核查 Mutagen 同步状态，删除临时文件进回收站。',
+      verified_at: '2026-12-20',
+    });
+    const handoff = await remember(cfg, {
+      kind: 'journal',
+      title: '知识库学习资料整理：4 本入库 raw/LLM',
+      body: '续 DeepSeek harness 会话整理知识库学习资料并完成第二批入库。',
+      projects: ['Knowledge'],
+    });
+    // Add background docs so corpus size reflects multi-topic IDF distribution
+    for (let i = 0; i < 16; i++) {
+      await remember(cfg, {
+        kind: 'fact',
+        title: `HALCON 算子标定条目 ${i}`,
+        body: `工业视觉标定记录 ${i}，含 onnxslim 导出参数。`,
+        verified_at: '2026-12-20',
+        force: true,
+      });
+    }
+
+    // 1) Irrelevant unspaced Chinese sentences (single incidental bigram: 标准 / 还是 / 不发)
+    expect(await search(cfg, { text: '古典吉他换尼龙弦调标准音' })).toEqual([]);
+    expect(await search(cfg, { text: '番茄炒蛋先炒蛋还是先炒番茄' })).toEqual([]);
+    expect(await search(cfg, { text: '红烧肉怎么炒糖色不发苦' })).toEqual([]);
+
+    // 2) Irrelevant multi-term bilingual / English queries (compound sub-part leakage, missing tech stack, passing body mention)
+    expect(await search(cfg, { text: 'Django ORM select_related prefetch_related 区别' })).toEqual([]);
+    expect(await search(cfg, { text: 'Kubernetes Pod CrashLoopBackOff 容器探针排查' })).toEqual([]);
+    expect(await search(cfg, { text: 'Rust borrow checker lifetime 生命周期借用检查' })).toEqual([]);
+    expect(await search(cfg, { text: 'Excel XLOOKUP 跨表匹配返回 NA' })).toEqual([]);
+    expect(await search(cfg, { text: 'Flutter StatefulWidget 生命周期' })).toEqual([]);
+    expect(await search(cfg, { text: 'React useEffect 依赖数组死循环', projectId: 'Games' })).toEqual([]);
+    expect(await search(cfg, { text: 'GraphQL Apollo Client cache normalization' })).toEqual([]);
+
+    // 3) Short genuine single-word & 2-3 char Chinese lookups must keep high recall
+    expect((await search(cfg, { text: 'HALCON' })).length).toBeGreaterThan(0);
+    expect((await search(cfg, { text: 'Mutagen' }))[0].id).toBe(mutagen.meta.id);
+    expect((await search(cfg, { text: 'onnxslim' })).length).toBeGreaterThan(0);
+    expect((await search(cfg, { text: '空盘' }))[0].id).toBe(probe.meta.id);
+    expect((await search(cfg, { text: '回收站' }))[0].id).toBe(mutagen.meta.id);
+    expect((await search(cfg, { text: '热重载' }))[0].id).toBe(mutagen.meta.id);
+    expect((await search(cfg, { text: '双网卡' }))[0].id).toBe(mutagen.meta.id);
+
+    // 4) Boundary genuine queries: all-part compound match (05-08 -> 05–08), short paraphrase, long conversational handoff
+    expect((await search(cfg, { text: '05-08 无料预检 探针' }))[0].id).toBe(probe.meta.id);
+    expect((await search(cfg, { text: 'Mutagen 同步 卡顿' }))[0].id).toBe(mutagen.meta.id);
+    expect((await search(cfg, { text: '你看下DeepSeek harness里面，刚才关于知识库学习资料整理与下载的对话，你接着后面做下去' }))[0].id).toBe(handoff.meta.id);
+  });
+
+  it('keeps lexical recall working in homogeneous vaults where most terms appear in every document', async () => {
+    const cfg = setup();
+    const first = await remember(cfg, { kind: 'lesson', title: '共享主题条目 0', body: '共享主题用于批量链接测试。', force: true });
+    for (let i = 1; i < 25; i++) {
+      await remember(cfg, { kind: 'lesson', title: `共享主题条目 ${i}`, body: '共享主题用于批量链接测试。', force: true });
+    }
+    const hits = await search(cfg, { text: '共享主题条目 99\n共享主题用于批量链接测试。', limit: 30 });
+    expect(hits.length).toBe(25);
+    expect(hits.some((h) => h.id === first.meta.id)).toBe(true);
+  });
+
+  it('recalls slash-prefixed dotted IDs, 1-char compound segments, and rare title entities under paraphrased Chinese', async () => {
+    const cfg = setup();
+    const codex = await remember(cfg, {
+      kind: 'preference',
+      title: 'Codex 可派：默认 aliapi/gpt-6.2-sol，复杂用 aliapi/gpt-6.3-astra',
+      body: '派发任务填完整模型 ID。',
+    });
+    const pyqt = await remember(cfg, {
+      kind: 'decision',
+      title: '桌面端维持 PyQt5/Python3.10',
+      body: '与现有构建链保持一致，不升级到 PyQt6。',
+    });
+    const arch = await remember(cfg, {
+      kind: 'journal',
+      title: '检索并入取代链标题与否决项记录',
+      body: '否决向量库与常驻服务（违反 C1–C3 约束）。',
+      projects: ['Mem'],
+    });
+    const tailscale = await remember(cfg, {
+      kind: 'lesson',
+      title: 'Tailscale 经 DERP 可达不等于直连',
+      body: '断线先对齐本机与对端日志。',
+    });
+    const trtexec = await remember(cfg, {
+      kind: 'lesson',
+      title: 'Native 冷建引擎崩溃时用 trtexec 建缓存',
+      body: '先在目标显卡生成 plan 文件再交给推理进程加载。',
+    });
+    const ocr = await remember(cfg, {
+      kind: 'fact',
+      title: 'PP-OCRv6 ONNX 导出与 TRT 规格',
+      body: '识别导出使用静态宽高输入。',
+      verified_at: '2026-12-20',
+    });
+    // Background records so rare-entity df threshold reflects a multi-topic vault
+    for (let i = 0; i < 20; i++) {
+      await remember(cfg, {
+        kind: 'fact',
+        title: `背景记录 ${i}`,
+        body: `普通视觉部署笔记 ${i}，含 300 毫秒超时与策略说明。`,
+        verified_at: '2026-12-20',
+        force: true,
+      });
+    }
+
+    // Slash-prefixed dotted IDs & 1-char segments (C1-C3 -> C1–C3)
+    expect((await search(cfg, { text: 'gpt-6.2-sol 模型 派发' }))[0].id).toBe(codex.meta.id);
+    expect((await search(cfg, { text: 'gpt-6.3-astra 模型 派发' }))[0].id).toBe(codex.meta.id);
+    expect((await search(cfg, { text: 'gpt-6.2-sol 派发子任务怎么填' }))[0].id).toBe(codex.meta.id);
+    expect((await search(cfg, { text: 'PyQt5 Python3.10 桌面界面版本要求' }))[0].id).toBe(pyqt.meta.id);
+    expect((await search(cfg, { text: 'C1-C3 架构 约束' })).map((h) => h.id)).toContain(arch.meta.id);
+
+    // Rare title-entity anchors stay findable even when Chinese symptom words are paraphrased
+    expect((await search(cfg, { text: 'Tailscale 跨网段打洞失败只能中转' }))[0].id).toBe(tailscale.meta.id);
+    expect((await search(cfg, { text: 'trtexec 离线预生成序列化推理文件' }))[0].id).toBe(trtexec.meta.id);
+    expect((await search(cfg, { text: 'PP-OCRv6 检测框裁切问题' }))[0].id).toBe(ocr.meta.id);
+
+    // Pure-digit body hits still must not bypass the coverage gate
+    expect(await search(cfg, { text: '沪深300指数基金定投止盈策略' })).toEqual([]);
   });
 });

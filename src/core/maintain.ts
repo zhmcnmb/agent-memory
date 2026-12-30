@@ -140,8 +140,12 @@ export async function maintain(
       }
     }
 
-    // 4) cache GC preview
-    const liveIdSet = new Set(all.map((r) => r.meta.id).filter((id) => !archivedIds.has(id)));
+    // 4) cache GC preview: keep only live (active/proposed) records; superseded records already passed heat on via passOnReinforce
+    const liveIdSet = new Set(
+      all
+        .filter((r) => (r.meta.status === 'active' || r.meta.status === 'proposed') && !archivedIds.has(r.meta.id))
+        .map((r) => r.meta.id),
+    );
     const rein = await readReinforce(cfg.cache);
     const deadReinIds = Object.keys(rein).filter((id) => !liveIdSet.has(id));
     let prunedSessions = 0;

@@ -395,6 +395,7 @@ async function run(argv: string[]): Promise<{ out: unknown; text?: string }> {
           ...p.expired.map((x) => `expired: ${x.id} ${x.title} (${x.valid_until})`),
           ...p.staleFacts.map((x) => `stale: ${x.id} ${x.title} (${x.verified_at})`),
           ...p.journalPileup.map((j) => `journals: ${j.project} (${j.active} active, ${j.olderThan30d} >30d)`),
+          ...p.recentJournals.map((j) => `recent-journal: ${j.id} [${j.project}] ${j.title} (${j.created.slice(0, 10)})`),
           ...p.staleOverviews.map((o) => `overview: ${o.project} (${o.activeKnowledge} active, ${o.currentLines} lines, ${o.newSinceUpdate} new)`),
           ...p.promotionCandidates.map((c) => `promote[${c.action}]: ${c.id} [${c.kind}] ${c.title} (${c.reason})`),
         ].join('\n'),

@@ -145,7 +145,10 @@ async function inspectWindow(cfg: PlanConfig, all: MemRecord[], nowMs: number) {
   const live = liveAll.filter((r) => !isExpired(r.meta, d0));
   const additions = live.filter(unprocessed);
   const added = additions.length;
-  const addedJournals = all.filter((r) => r.meta.status === 'active' && r.meta.kind === 'journal' && !r.meta.private && unprocessed(r)).length;
+  const addedJournalRecs = all
+    .filter((r) => r.meta.status === 'active' && r.meta.kind === 'journal' && !r.meta.private && unprocessed(r))
+    .sort(byNewest);
+  const addedJournals = addedJournalRecs.length;
   const globalPrefs = live.filter((r) => r.meta.kind === 'preference' && r.meta.scope === 'global');
   const globalPrefChars = globalPrefs.reduce((n, r) => n + prefLine(r).length + 1, 0);
   const shortenableGlobalPrefs = globalPrefs.filter((r) => !isFixed(r) && firstPara(r.body, 1000).length > 150);
@@ -172,7 +175,7 @@ async function inspectWindow(cfg: PlanConfig, all: MemRecord[], nowMs: number) {
   }
   if (expiredArchivableCount > 0) reasons.push(en ? `${expiredArchivableCount} expired ready to archive` : `${expiredArchivableCount} 条过期可归档`);
   if (journalArchivableProjects > 0) reasons.push(en ? `${journalArchivableProjects} projects with archivable old journals` : `${journalArchivableProjects} 个项目有旧 journal 可归档`);
-  return { due: { due: reasons.length > 0, reasons, since, added, globalPrefChars }, additions };
+  return { due: { due: reasons.length > 0, reasons, since, added, globalPrefChars }, additions, addedJournals: addedJournalRecs };
 }
 
 export interface PlanItem {
@@ -188,6 +191,7 @@ export interface PlanItem {
 }
 
 export interface JournalPileup { project: string; active: number; olderThan30d: number }
+export interface RecentJournal { id: string; project: string; title: string; created: string }
 export interface StaleOverview { project: string; id: string; activeKnowledge: number; currentLines: number; newSinceUpdate: number }
 export interface PromotionCandidate {
   id: string;
@@ -209,12 +213,13 @@ export async function consolidationPlan(
     expired: (Ref & { valid_until: string })[];
     staleFacts: (Ref & { verified_at: string })[];
     journalPileup: JournalPileup[];
+    recentJournals: RecentJournal[];
     staleOverviews: StaleOverview[];
     promotionCandidates: PromotionCandidate[];
   }
 > {
   all ??= await scanAll(cfg);
-  const { due, additions } = await inspectWindow(cfg, all, Date.now());
+  const { due, additions, addedJournals } = await inspectWindow(cfg, all, Date.now());
   const d0 = today(cfg.timezone);
   const live = all.filter((r) => r.meta.status === 'active' && MERGEABLE.includes(r.meta.kind) && !r.meta.private);
   // keep active project cards in the search pool so project aliases resolve during neighbor lookup
@@ -285,7 +290,14 @@ export async function consolidationPlan(
       staleOverviews.push({ project: pid, id: card.meta.id, activeKnowledge: projRecs.length, currentLines, newSinceUpdate });
     }
   }
-  return { ...due, items, longPreferences, expired, staleFacts, journalPileup, staleOverviews, promotionCandidates };
+  const recentJournals: RecentJournal[] = addedJournals.slice(0, 15).map((r) => ({
+    id: r.meta.id,
+    project: r.meta.projects?.[0] ?? '',
+    title: r.meta.title,
+    created: r.meta.created,
+  }));
+
+  return { ...due, items, longPreferences, expired, staleFacts, journalPileup, recentJournals, staleOverviews, promotionCandidates };
 }
 
 export async function markConsolidated(cfg: Pick<Config, 'vault' | 'cache' | 'timezone'>, reviewed?: ReadonlyMap<string, MemRecord>): Promise<string> {

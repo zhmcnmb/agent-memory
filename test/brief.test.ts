@@ -256,4 +256,39 @@ describe('brief', () => {
     expect(plan.journalPileup).toEqual([{ project: 'Alpha-LED', active: JOURNAL_PILEUP_TRIGGER, olderThan30d: 1 }]);
     expect(plan.promotionCandidates.some((c) => c.id === gPref.meta.id && c.action === 'promote_rules')).toBe(true);
   });
+
+  it('consolidationPlan.recentJournals returns unprocessed active non-private journals newest-first capped at 15', async () => {
+    const cfg = setup();
+    await remember(cfg, { kind: 'project', title: 'P', body: '', byHuman: true });
+    const nowMs = Date.now();
+    await remember(cfg, { kind: 'journal', title: '已整理旧日志', body: '- 做了：old', projects: ['P'], created: new Date(nowMs - 60 * 60_000).toISOString() });
+    writeFileSync(path.join(cfg.vault, '.amv.json'), JSON.stringify({ amv: 1, consolidated_at: new Date(nowMs - 30 * 60_000).toISOString() }));
+
+    const createdIds: string[] = [];
+    for (let i = 1; i <= 17; i++) {
+      const r = await remember(cfg, {
+        kind: 'journal',
+        title: `新进展 ${String(i).padStart(2, '0')}`,
+        body: `- 做了：项 ${i}`,
+        projects: ['P'],
+        created: new Date(nowMs - (25 - i) * 60_000).toISOString(),
+      });
+      createdIds.push(r.meta.id);
+    }
+    // private and superseded journals must be excluded
+    await remember(cfg, { kind: 'journal', title: '私密进展', body: '- 做了：secret', projects: ['P'], private: true, created: new Date(nowMs - 4 * 60_000).toISOString() });
+    const oldJ = await remember(cfg, { kind: 'journal', title: '将被取代', body: '- 做了：v1', projects: ['P'], created: new Date(nowMs - 6 * 60_000).toISOString() });
+    const repJ = await remember(cfg, { kind: 'journal', title: '取代版本', body: '- 做了：v2', projects: ['P'], supersedes: [oldJ.meta.id], created: new Date(nowMs - 2 * 60_000).toISOString() });
+
+    const plan = await consolidationPlan(cfg);
+    expect(plan.recentJournals).toHaveLength(15);
+    expect(plan.recentJournals[0]).toMatchObject({ id: repJ.meta.id, project: 'P', title: '取代版本' });
+    expect(plan.recentJournals.some((j) => j.id === oldJ.meta.id || j.title === '私密进展' || j.title === '已整理旧日志')).toBe(false);
+    // newest-first ordering
+    expect(plan.recentJournals[1].id).toBe(createdIds[16]);
+    expect(plan.recentJournals[14].id).toBe(createdIds[3]);
+
+    await markConsolidated(cfg);
+    expect((await consolidationPlan(cfg)).recentJournals).toEqual([]);
+  });
 });

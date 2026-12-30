@@ -3,6 +3,7 @@ import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CONSOLIDATE_PROVIDERS, type Config, type ConsolidateConfig, type ConsolidateProvider } from './config.js';
+import { OVERVIEW_MAX_CHARS, OVERVIEW_MAX_LINES } from './brief.js';
 import { consolidationPlan, isFixed, markConsolidated, type Due } from './consolidate.js';
 import { withLock } from './lock.js';
 import { gitSnapshotVault, maintain, type GitSnapshotResult, type MaintainResult } from './maintain.js';
@@ -13,9 +14,10 @@ import { atomicWrite, parseJson, scanAll } from './vault.js';
 const STATE_FILE = 'auto-consolidate.json';
 const EMPTY_MCP_FILE = 'amem-empty-mcp.json';
 const COOLDOWN_MS = 6 * 3_600_000;
+const BACKOFF_2_COOLDOWN_MS = 24 * 3_600_000;
+export const MAX_CONSECUTIVE_ERRORS = 3;
+const MAX_STORED_APPLIED_ACTIONS = 30;
 const DEFAULT_TIMEOUT_SEC = 180;
-const MAX_OVERVIEW_LINES = 10;
-const MAX_OVERVIEW_CHARS = 600;
 const MAX_PROMPT_ITEMS = 25;
 const MAX_PROMPT_CHARS = 80_000;
 const MAX_RECORD_BODY_CHARS = 8_000;
@@ -31,6 +33,8 @@ export interface AutoConsolidateState {
   summary?: string;
   appliedCount?: number;
   skippedCount?: number;
+  consecutiveErrors?: number;
+  appliedActions?: { op: string; target: string; resultId?: string }[];
   error?: string;
 }
 
@@ -96,9 +100,16 @@ export function readAutoConsolidateWarning(cfg: Pick<Config, 'cache' | 'lang'>):
   const st = readAutoConsolidateState(cfg.cache);
   if (!st || st.status !== 'error' || !st.error) return null;
   const err = st.error.slice(0, 140).replace(/\s+/g, ' ');
+  const errs = st.consecutiveErrors ?? 1;
+  const target = `${st.provider ?? 'auto'}/${st.model ?? 'default'}`;
+  if (errs >= MAX_CONSECUTIVE_ERRORS) {
+    return cfg.lang === 'en'
+      ? `[amem] background consolidation paused after ${errs} consecutive failures (${target}): ${err}. Run amem consolidate --auto --dry-run (or --auto) to inspect and reset.`
+      : `[amem] 后台静默整理已连续失败 ${errs} 次并暂停（${target}）：${err}。运行 amem consolidate --auto --dry-run（或 --auto）排查并重置。`;
+  }
   return cfg.lang === 'en'
-    ? `[amem] last background consolidation failed (${st.provider ?? 'auto'}/${st.model ?? 'default'}): ${err}. Run amem consolidate --auto --dry-run to inspect.`
-    : `[amem] 上次静默整理失败（${st.provider ?? 'auto'}/${st.model ?? 'default'}）：${err}。运行 amem consolidate --auto --dry-run 排查。`;
+    ? `[amem] last background consolidation failed (${target}): ${err}. Run amem consolidate --auto --dry-run to inspect.`
+    : `[amem] 上次静默整理失败（${target}）：${err}。运行 amem consolidate --auto --dry-run 排查。`;
 }
 
 /** True when automatic background consolidation is enabled in config and not suppressed by env. */
@@ -110,7 +121,7 @@ export function isAutoConsolidateEnabled(cfg: Pick<Config, 'consolidate'>, env: 
 
 /**
  * Non-blocking detached spawn from `brief --hook` when consolidation is due.
- * Protected by a 6-hour cooldown written before spawning so concurrent sessions never stampede.
+ * Protected by a 6h cooldown (24h after 2 consecutive failures; paused at >=3 until a manual run succeeds).
  */
 export async function maybeSpawnAutoConsolidate(
   cfg: Config,
@@ -122,14 +133,19 @@ export async function maybeSpawnAutoConsolidate(
   // Claim the cooldown across Pi and hook processes; never spawn if the claim could not be saved.
   return withLock(cfg.cache, async () => {
     const prev = readAutoConsolidateState(cfg.cache);
+    const prevErrors = prev?.consecutiveErrors ?? (prev?.status === 'error' ? 1 : 0);
+    if (prevErrors >= MAX_CONSECUTIVE_ERRORS) return false;
+    const cooldownMs = prevErrors === 2 ? BACKOFF_2_COOLDOWN_MS : COOLDOWN_MS;
     const elapsed = Date.now() - (Date.parse(prev?.lastAttemptAt ?? '') || 0);
-    if (elapsed >= 0 && elapsed < COOLDOWN_MS) return false;
+    if (elapsed >= 0 && elapsed < cooldownMs) return false;
     const claim: AutoConsolidateState = {
       lastSuccessAt: prev?.lastSuccessAt,
       lastAttemptAt: isoNow(cfg.timezone),
       status: 'running',
       provider: cfg.consolidate?.provider,
       model: cfg.consolidate?.model,
+      ...(prevErrors > 0 && { consecutiveErrors: prevErrors }),
+      ...(prev?.appliedActions?.length && { appliedActions: prev.appliedActions }),
     };
     if (!await writeState(cfg.cache, claim)) return false;
     try {
@@ -149,7 +165,7 @@ export async function maybeSpawnAutoConsolidate(
       child.unref();
       return true;
     } catch (err) {
-      await writeState(cfg.cache, { ...claim, status: 'error', error: (err as Error).message });
+      await writeState(cfg.cache, { ...claim, status: 'error', consecutiveErrors: prevErrors + 1, error: (err as Error).message });
       return false;
     }
   }, { name: 'auto-spawn', timeoutMs: 300 }).catch(() => false);
@@ -477,7 +493,7 @@ function buildPrompts(
     '3. Only merge identical kinds and scopes covering the same rule/bug/fact. Never change kind or reach. Preserve ALL concrete thresholds, numbers, paths, constraints, and evidence paragraphs in the merged body.',
     '4. When two records are related but distinct, emit "link" instead of "merge".',
     '5. For "shorten_preference", output ONLY "first_paragraph" (one crisp single-line sentence <=120 chars keeping every hard rule). Remaining detail paragraphs are preserved automatically by the host.',
-    '6. For "update_overview", write a compact <=8 line Chinese project overview (architecture/key rules/main boundaries) from current_overview and sample_titles.',
+    `6. For "update_overview", write a compact <=${OVERVIEW_MAX_LINES} lines and <=${OVERVIEW_MAX_CHARS} chars Chinese project overview (architecture/key rules/main boundaries) from current_overview and sample_titles.`,
     '7. If an item needs no action, omit it or emit {"op":"skip","id":"...","reason":"..."}.',
     'Allowed action schemas:',
     '- {"op":"merge","old_ids":["id1","id2"],"kind":"lesson|decision|fact|preference","title":"...","body":"..."}',
@@ -497,9 +513,9 @@ function buildPrompts(
 }
 
 function capOverview(text: string): string {
-  const lines = text.trim().split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim()).slice(0, MAX_OVERVIEW_LINES);
+  const lines = text.trim().split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim()).slice(0, OVERVIEW_MAX_LINES);
   const joined = lines.join('\n');
-  return joined.length > MAX_OVERVIEW_CHARS ? joined.slice(0, MAX_OVERVIEW_CHARS - 1).trimEnd() + '…' : joined;
+  return joined.length > OVERVIEW_MAX_CHARS ? joined.slice(0, OVERVIEW_MAX_CHARS - 1).trimEnd() + '…' : joined;
 }
 
 /**
@@ -544,6 +560,8 @@ export async function autoConsolidate(cfg: Config, opts: AutoConsolidateOptions 
           status,
           provider: eff.provider,
           model: eff.model,
+          consecutiveErrors: 0,
+          ...(prevState?.appliedActions?.length ? { appliedActions: prevState.appliedActions } : {}),
           ...(maintChanged && {
             summary: 'deterministic maintenance cleared all due triggers',
             appliedCount: 0,
@@ -581,6 +599,8 @@ export async function autoConsolidate(cfg: Config, opts: AutoConsolidateOptions 
           summary: 'no eligible semantic actions',
           appliedCount: 0,
           skippedCount: skipped.length,
+          consecutiveErrors: 0,
+          ...(prevState?.appliedActions?.length ? { appliedActions: prevState.appliedActions } : {}),
         });
       }
       return {
@@ -809,6 +829,8 @@ export async function autoConsolidate(cfg: Config, opts: AutoConsolidateOptions 
       summary,
       appliedCount: applied.length,
       skippedCount: skipped.length,
+      consecutiveErrors: 0,
+      appliedActions: applied.slice(0, MAX_STORED_APPLIED_ACTIONS),
     });
     return {
       status: 'ok',
@@ -824,12 +846,15 @@ export async function autoConsolidate(cfg: Config, opts: AutoConsolidateOptions 
     };
   } catch (e) {
     if (!dryRun) {
+      const prevErrors = prevState?.consecutiveErrors ?? (prevState?.status === 'error' ? 1 : 0);
       await writeState(cfg.cache, {
         ...(prevState?.lastSuccessAt ? { lastSuccessAt: prevState.lastSuccessAt } : {}),
         lastAttemptAt: isoNow(cfg.timezone),
         status: 'error',
         provider: eff.provider,
         model: eff.model,
+        consecutiveErrors: prevErrors + 1,
+        ...(prevState?.appliedActions?.length ? { appliedActions: prevState.appliedActions } : {}),
         error: (e as Error).message,
       });
     }

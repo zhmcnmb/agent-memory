@@ -13,7 +13,7 @@ import {
   readAutoConsolidateWarning,
   spawnWithStdin,
 } from '../src/core/auto_consolidate.js';
-import { brief } from '../src/core/brief.js';
+import { brief, OVERVIEW_MAX_CHARS, OVERVIEW_MAX_LINES } from '../src/core/brief.js';
 import { loadConfig, type Config } from '../src/core/config.js';
 import { consolidationDue, consolidationPlan, markConsolidated, OVERVIEW_KNOWLEDGE_TRIGGER } from '../src/core/consolidate.js';
 import { addJournal } from '../src/core/journal.js';
@@ -232,13 +232,16 @@ describe('maintain & periodic triggers', () => {
   it('triggers consolidationDue only on actionable conditions and never spins on stale facts, grace-period expiry, or recent journals', async () => {
     const cfg = setup({ consolidate: { intervalDays: 7, keepJournals: 2, journalArchiveDays: 30, expiredArchiveDays: 14 } });
     await remember(cfg, { kind: 'project', title: 'P', body: '' });
+    const nowMs = Date.now();
+    const ymdAgo = (days: number) => new Date(nowMs - days * 86_400_000).toISOString().slice(0, 10);
+    const isoAgo = (days: number) => new Date(nowMs - days * 86_400_000).toISOString();
     // non-actionable items that maintain()/autoConsolidate cannot clear:
     // 1) stale >90d fact, 2) pinned expired record, 3) grace-period expired record, 4) recent (<30d) journals, 5) fixed long prefs > 2700 chars
-    await remember(cfg, { kind: 'fact', title: '陈旧事实', body: '超过90天未复核。', projects: ['P'], verified_at: '2026-01-01', created: '2026-01-01T10:00:00+08:00' });
+    await remember(cfg, { kind: 'fact', title: '陈旧事实', body: '超过90天未复核。', projects: ['P'], verified_at: '2025-01-01', created: '2025-01-01T10:00:00+08:00' });
     await remember(cfg, { kind: 'fact', title: '置顶过期', body: '不归档', verified_at: '2025-10-01', valid_until: '2025-10-15', pinned: true, created: '2025-10-01T10:00:00+08:00' });
-    await remember(cfg, { kind: 'fact', title: '宽限期内过期', body: '刚过期', verified_at: '2026-12-01', valid_until: '2026-12-13', created: '2026-12-01T10:00:00+08:00' });
+    await remember(cfg, { kind: 'fact', title: '宽限期内过期', body: '刚过期', verified_at: ymdAgo(15), valid_until: ymdAgo(2), created: isoAgo(15) });
     for (let i = 0; i < 16; i++) {
-      await remember(cfg, { kind: 'journal', title: `近期进展 ${i}`, body: `- 做了：${i}`, projects: ['P'], created: '2026-12-14T10:00:00+08:00' });
+      await remember(cfg, { kind: 'journal', title: `近期进展 ${i}`, body: `- 做了：${i}`, projects: ['P'], created: isoAgo(1) });
     }
     for (let i = 0; i < 15; i++) {
       await remember(cfg, {
@@ -247,12 +250,11 @@ describe('maintain & periodic triggers', () => {
         body: `这是第 ${i} 条固定全局偏好，总字符数超过两千七百但不可被自动压缩。`.repeat(5),
         byHuman: true,
         force: true,
-        created: '2026-12-01T10:00:00+08:00',
+        created: isoAgo(14),
       });
     }
     await markConsolidated(cfg);
 
-    const nowMs = Date.parse('2026-12-15T12:00:00+08:00');
     const steady = await consolidationDue(cfg, undefined, nowMs);
     expect(steady.due).toBe(false);
 
@@ -757,5 +759,143 @@ describe('autoConsolidate with custom model', () => {
       force: true,
     });
     expect((await consolidationDue(cfgPref)).due).toBe(true);
+  });
+
+  it('prunes superseded and archived keys from reinforce.json while retaining active and proposed records (M6)', async () => {
+    const cfg = setup({ consolidate: { gitSnapshot: false } });
+    const oldRec = await remember(cfg, { kind: 'lesson', title: '旧经验', body: '旧内容' });
+    await reinforceIds(cfg.cache, [oldRec.meta.id]);
+    const newRec = await supersede(cfg, [oldRec.meta.id], { title: '新经验', body: '新内容', force: true });
+    const propRec = await remember(cfg, { kind: 'lesson', title: '待审经验', body: '待审内容', status: 'proposed', force: true });
+    await reinforceIds(cfg.cache, [propRec.meta.id, 'les_MISSING000000000000000']);
+
+    // before maintain: superseded oldRec is still in reinforce.json, and newRec inherited its days
+    const before = await readReinforce(cfg.cache);
+    expect(before[oldRec.meta.id]).toBeDefined();
+    expect(before[newRec.meta.id]?.days.length).toBeGreaterThanOrEqual(1);
+
+    const dry = await maintain(cfg, { dryRun: true });
+    expect(dry.prunedReinforce).toBe(2); // oldRec (superseded) + les_MISSING
+    const res = await maintain(cfg);
+    expect(res.prunedReinforce).toBe(2);
+    const after = await readReinforce(cfg.cache);
+    expect(after[oldRec.meta.id]).toBeUndefined();
+    expect(after['les_MISSING000000000000000']).toBeUndefined();
+    expect(after[newRec.meta.id]?.days.length).toBeGreaterThanOrEqual(1);
+    expect(after[propRec.meta.id]?.days.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('clamps autoConsolidate overviews to brief limits (8 lines / 400 chars) and keeps recentJournals out of background prompts (M5 & M8)', async () => {
+    const cfg = setup({ consolidate: { provider: 'pi', model: 'fast', gitSnapshot: false } });
+    await remember(cfg, { kind: 'project', title: 'P', body: '' });
+    for (let i = 0; i < OVERVIEW_KNOWLEDGE_TRIGGER; i++) {
+      await remember(cfg, { kind: 'lesson', title: `项目知识 ${i}`, body: `详情 ${i}`, projects: ['P'], force: true });
+    }
+    await addJournal(cfg, 'P', 'UNIQUE_JOURNAL_SHOULD_NOT_ENTER_BG_PROMPT', '- 做了：阶段一');
+
+    let capturedSystem = '';
+    let capturedUser = '';
+    const hugeOverview = Array.from({ length: 12 }, (_, i) => `- 第 ${i + 1} 行：${'超长项目架构描述内容。'.repeat(6)}`).join('\n');
+    const res = await autoConsolidate(cfg, {
+      force: true,
+      invoke: async ({ system, user }) => {
+        capturedSystem = system;
+        capturedUser = user;
+        return JSON.stringify({
+          summary: 'overview capped',
+          actions: [{ op: 'update_overview', project: 'P', overview: hugeOverview }],
+        });
+      },
+    });
+    expect(res.status).toBe('ok');
+    expect(capturedSystem).toContain(`<=8 lines and <=400 chars`);
+    expect(capturedUser).not.toContain('UNIQUE_JOURNAL_SHOULD_NOT_ENTER_BG_PROMPT');
+    const body = (await get(cfg, 'prj_P')).body.trim();
+    expect(body.split('\n').filter((l) => l.trim()).length).toBeLessThanOrEqual(OVERVIEW_MAX_LINES);
+    expect(body.length).toBeLessThanOrEqual(OVERVIEW_MAX_CHARS);
+    expect((await lint(cfg)).filter((i) => i.msg.includes('project overview exceeds brief limit'))).toEqual([]);
+  });
+
+  it('enforces failure backoff circuit-breaker (1->6h, 2->24h, 3->paused), persists appliedActions (<=30), resets on manual success, and works without .git (M9)', async () => {
+    const cfg = setup({ consolidate: { provider: 'pi', model: 'fast', auto: true, gitSnapshot: false } });
+    const entry = path.join(cfg.vault, 'noop.cjs');
+    writeFileSync(entry, 'process.exit(0);', 'utf8');
+    // seed >30 linkable items + no .git dir
+    const ids: string[] = [];
+    for (let i = 0; i < 34; i++) {
+      ids.push((await remember(cfg, { kind: 'lesson', title: `共享主题条目 ${i}`, body: '共享主题用于批量链接测试。', force: true })).meta.id);
+    }
+
+    // 1) initial successful run without .git persists appliedActions capped at 30 and consecutiveErrors=0
+    const okRes = await autoConsolidate(cfg, {
+      force: true,
+      invoke: async ({ user }) => {
+        const items = JSON.parse(user).new_items as { id: string; neighbors: { id: string }[] }[];
+        return JSON.stringify({
+          summary: 'batch link',
+          actions: items.filter((x) => x.neighbors.length > 0).map((x) => ({ op: 'link', id: x.id, related: [x.neighbors[0].id] })),
+        });
+      },
+    });
+    expect(okRes.status).toBe('ok');
+    expect(okRes.applied.length).toBeGreaterThan(30);
+    const stOk = readAutoConsolidateState(cfg.cache)!;
+    expect(stOk.consecutiveErrors).toBe(0);
+    expect(stOk.appliedActions).toHaveLength(30);
+
+    // 2) skipped_not_due preserves prior appliedActions and keeps consecutiveErrors=0
+    const skipRes = await autoConsolidate(cfg, { invoke: async () => '{"actions":[]}' });
+    expect(skipRes.status).toBe('skipped_not_due');
+    expect(readAutoConsolidateState(cfg.cache)?.appliedActions).toHaveLength(30);
+    expect(readAutoConsolidateState(cfg.cache)?.consecutiveErrors).toBe(0);
+
+    // add fresh items so failures actually invoke model
+    await new Promise((r) => setTimeout(r, 1100));
+    await remember(cfg, { kind: 'lesson', title: '共享主题新条 A', body: '共享主题用于触发报错。', force: true });
+    await remember(cfg, { kind: 'lesson', title: '共享主题新条 B', body: '共享主题用于触发报错。', force: true });
+
+    const setAttemptHoursAgo = (hours: number) => {
+      const st = readAutoConsolidateState(cfg.cache)!;
+      st.lastAttemptAt = new Date(Date.now() - hours * 3_600_000).toISOString();
+      writeFileSync(path.join(cfg.cache, 'auto-consolidate.json'), JSON.stringify(st, null, 2));
+    };
+    const due = { ...(await consolidationDue(cfg)), due: true };
+    const spawnEnv = { ...process.env, AMEM_SKIP_AUTO_CONSOLIDATE: '0' };
+
+    // Failure 1 -> consecutiveErrors=1, preserves appliedActions & lastSuccessAt, 6h cooldown
+    await expect(autoConsolidate(cfg, { force: true, invoke: async () => { throw new Error('err-1'); } })).rejects.toThrow('err-1');
+    const st1 = readAutoConsolidateState(cfg.cache)!;
+    expect(st1.consecutiveErrors).toBe(1);
+    expect(st1.lastSuccessAt).toBe(stOk.lastSuccessAt);
+    expect(st1.appliedActions).toHaveLength(30);
+    expect(readAutoConsolidateWarning(cfg)).toContain('上次静默整理失败');
+    setAttemptHoursAgo(5);
+    expect(await maybeSpawnAutoConsolidate(cfg, entry, due, spawnEnv)).toBe(false);
+    setAttemptHoursAgo(7);
+    expect(await maybeSpawnAutoConsolidate(cfg, entry, due, spawnEnv)).toBe(true);
+    // claim written by maybeSpawnAutoConsolidate MUST preserve consecutiveErrors=1 so next error increments to 2
+    expect(readAutoConsolidateState(cfg.cache)?.consecutiveErrors).toBe(1);
+
+    // Failure 2 -> consecutiveErrors=2, 24h cooldown
+    await expect(autoConsolidate(cfg, { force: true, invoke: async () => { throw new Error('err-2'); } })).rejects.toThrow('err-2');
+    expect(readAutoConsolidateState(cfg.cache)?.consecutiveErrors).toBe(2);
+    setAttemptHoursAgo(12);
+    expect(await maybeSpawnAutoConsolidate(cfg, entry, due, spawnEnv)).toBe(false);
+    setAttemptHoursAgo(25);
+    expect(await maybeSpawnAutoConsolidate(cfg, entry, due, spawnEnv)).toBe(true);
+
+    // Failure 3 -> consecutiveErrors=3, circuit breaker OPEN even after 72h
+    await expect(autoConsolidate(cfg, { force: true, invoke: async () => { throw new Error('err-3'); } })).rejects.toThrow('err-3');
+    expect(readAutoConsolidateState(cfg.cache)?.consecutiveErrors).toBe(3);
+    setAttemptHoursAgo(72);
+    expect(await maybeSpawnAutoConsolidate(cfg, entry, due, spawnEnv)).toBe(false);
+    expect(readAutoConsolidateWarning(cfg)).toContain('连续失败 3 次并暂停');
+    expect(readAutoConsolidateWarning({ cache: cfg.cache, lang: 'en' })).toContain('paused after 3 consecutive failures');
+
+    // Manual autoConsolidate() still works and resets consecutiveErrors to 0
+    const recovered = await autoConsolidate(cfg, { force: true, invoke: async () => '{"summary":"recovered","actions":[]}' });
+    expect(recovered.status).toBe('ok');
+    expect(readAutoConsolidateState(cfg.cache)?.consecutiveErrors).toBe(0);
+    expect(readAutoConsolidateWarning(cfg)).toBeNull();
   });
 });

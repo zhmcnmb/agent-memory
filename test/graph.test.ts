@@ -165,4 +165,117 @@ describe('graph, expiry, lint', () => {
       expect.objectContaining({ level: 'error', msg: expect.stringMatching(/sits outside projects\/RightProj\/journal\//) }),
     ]));
   });
+
+  it('lint checks project overview brief limits and zero-LLM rule-vs-preference duplication without false positives', async () => {
+    const cfg = setup();
+    // M5: project overview line & char limits (8 lines / 400 chars)
+    await remember(cfg, { kind: 'project', title: 'OkProj', body: Array(8).fill('- 短行').join('\n'), byHuman: true });
+    await remember(cfg, { kind: 'project', title: 'ManyLines', body: Array(9).fill('- 超行').join('\n'), byHuman: true });
+    await remember(cfg, { kind: 'project', title: 'ManyChars', body: '字'.repeat(401), byHuman: true });
+    await remember(cfg, { kind: 'project', title: 'PrivOver', body: '字'.repeat(500), private: true, byHuman: true });
+
+    // M7b: rules/*.md vs active non-expired global preferences
+    mkdirSync(path.join(cfg.vault, 'rules'), { recursive: true });
+    writeFileSync(
+      path.join(cfg.vault, 'rules', 'personal-rules.md'),
+      [
+        '---',
+        'title: 个人通用规则',
+        'targets: { host-a: "~/.pi/agent/AGENTS.md" }',
+        '---',
+        '# 用户规则',
+        '',
+        '- 无自动转码 Hook 时，不直接读 BMP 原图，先无损转 PNG 到任务临时目录再看（不改尺寸）。',
+        '- 搜索文本用 `rg`（不用 `Select-String`/`Get-ChildItem -Recurse`），语法结构用 `ast-grep`。',
+        '- 清理文件走 `windows-cleanup` 技能；默认保留原始数据、模型、配置。',
+        '- 文本 API 显式指定编码；保持原有编码、BOM、行尾、缩进与风格。',
+        '- Always run `npm test` before pushing.',
+        '- Default timeout is 180 seconds.',
+        '',
+      ].join('\n'),
+    );
+
+    const dupExact = await remember(cfg, {
+      kind: 'preference',
+      title: '不直接读 BMP 原图',
+      body: '无自动转码 Hook 时，不直接读 BMP 原图，先无损转 PNG 到任务临时目录再看（不改尺寸）。',
+      force: true,
+    });
+    const dupReword = await remember(cfg, {
+      kind: 'preference',
+      title: '搜索工具',
+      body: '搜索文本用 rg（不用 Select-String 或 Get-ChildItem -Recurse），语法结构用 ast-grep。',
+      force: true,
+    });
+    const dupMulti = await remember(cfg, {
+      kind: 'preference',
+      title: '清理与编码',
+      body: '清理文件走 windows-cleanup 技能；文本 API 显式指定编码。',
+      force: true,
+    });
+    const dupEn = await remember(cfg, {
+      kind: 'preference',
+      title: 'Run tests',
+      body: 'Always run npm test before pushing code.',
+      force: true,
+    });
+    // must NOT be flagged: half-overlap with unique clause, polarity/negation flip, number diff, project-scoped, expired, private
+    const halfOverlap = await remember(cfg, {
+      kind: 'preference',
+      title: '编码与缓存',
+      body: '文本 API 显式指定编码，保持原有编码、BOM、行尾、缩进与风格；pip/npm 缓存放 D 盘。',
+      force: true,
+    });
+    const negZh = await remember(cfg, {
+      kind: 'preference',
+      title: '直接读 BMP',
+      body: '无自动转码 Hook 时，直接读 BMP 原图，不用转 PNG 到任务临时目录再看。',
+      force: true,
+    });
+    const negEn = await remember(cfg, {
+      kind: 'preference',
+      title: 'Skip tests',
+      body: 'Never run npm test before pushing.',
+      force: true,
+    });
+    const numDiff = await remember(cfg, {
+      kind: 'preference',
+      title: 'Long timeout',
+      body: 'Default timeout is 900 seconds.',
+      force: true,
+    });
+    const projScoped = await remember(cfg, {
+      kind: 'preference',
+      title: '项目内测试规则',
+      body: 'Always run npm test before pushing.',
+      projects: ['OkProj'],
+      force: true,
+    });
+    const expiredDup = await remember(cfg, {
+      kind: 'preference',
+      title: '过期重复偏好',
+      body: 'Always run npm test before pushing.',
+      valid_until: '2020-01-01',
+      force: true,
+    });
+    const privateDup = await remember(cfg, {
+      kind: 'preference',
+      title: '私密重复偏好',
+      body: 'Always run npm test before pushing.',
+      private: true,
+      force: true,
+    });
+
+    const issues = await lint(cfg);
+    const ovIssues = issues.filter((i) => i.msg.includes('project overview exceeds brief limit'));
+    expect(ovIssues.every((i) => i.level === 'info')).toBe(true);
+    expect(ovIssues.map((i) => i.path).sort()).toEqual(['projects/ManyChars/project.md', 'projects/ManyLines/project.md']);
+
+    const dupIssues = issues.filter((i) => i.msg.includes('global preference appears covered by'));
+    expect(dupIssues.every((i) => i.level === 'info')).toBe(true);
+    expect(dupIssues.map((i) => i.path).sort()).toEqual([dupEn.path, dupExact.path, dupMulti.path, dupReword.path].sort());
+    for (const nonDup of [halfOverlap, negZh, negEn, numDiff, projScoped, expiredDup, privateDup]) {
+      expect(dupIssues.some((i) => i.path === nonDup.path)).toBe(false);
+    }
+  });
 });

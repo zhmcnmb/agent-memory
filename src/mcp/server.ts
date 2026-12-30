@@ -281,14 +281,14 @@ export async function callTool(cfg: Config, name: string, a: Args, mode: CallMod
       const resolved = resolveCanonicalProject(rawProject, all);
       const project = resolved.id;
       const sup = arr(a, 'supersedes');
-      const since24h = Date.now() - 24 * 3_600_000;
-      const recentSame = sup?.length
+      const since7d = Date.now() - 7 * 86_400_000;
+      const r = await addJournal(cfg, project, need(a, 'title'), need(a, 'body'), sup, s(a, 'topic_key'));
+      const recentSame = r.meta.supersedes?.length
         ? []
         : (await journalEntries(cfg, project, all))
-            .filter((x) => (Date.parse(x.meta.created) || 0) >= since24h)
+            .filter((x) => (Date.parse(x.meta.created) || 0) >= since7d)
             .slice(0, 3)
             .map((x) => ({ id: x.meta.id, title: x.meta.title }));
-      const r = await addJournal(cfg, project, need(a, 'title'), need(a, 'body'), sup, s(a, 'topic_key'));
       const known = projectIds(all);
       return {
         id: r.meta.id,

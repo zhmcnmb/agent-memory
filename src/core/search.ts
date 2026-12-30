@@ -34,19 +34,22 @@ function emitCompoundAscii(raw: string, out: string[]): void {
     }
   };
   add(raw, raw.length === 1 ? 1 : 2);
-  // dot/slash segments keep underscore/hyphen compounds intact (sub_server.py -> sub_server, py)
-  const dotParts = raw.split(/[./]+/).filter(Boolean);
-  for (const dp of dotParts) {
-    add(dp);
-    // underscore/hyphen segments + adjacent pairs (amem_journal_add -> amem, journal, add, amem_journal, journal_add)
-    const segs = dp.split(/[_-]+/).filter(Boolean);
-    if (segs.length >= 3) {
-      for (let i = 0; i + 1 < segs.length; i++) add(`${segs[i]}_${segs[i + 1]}`);
-    }
-    for (const seg of segs) {
-      add(seg);
-      const sub = seg.split(CAMEL_DIGIT).filter(Boolean);
-      if (sub.length > 1) for (const p of sub) add(p);
+  // Split slashes before dots so slash-prefixed dotted IDs (aliapi/gpt-6.2-sol, PyQt5/Python3.10, Views/MainWindow.xaml.cs)
+  // emit the intact dotted identifier alongside its dot/underscore/camel sub-parts.
+  for (const sp of raw.split('/').filter(Boolean)) {
+    add(sp);
+    for (const dp of sp.split('.').filter(Boolean)) {
+      add(dp);
+      // underscore/hyphen segments + adjacent pairs (amem_journal_add -> amem, journal, add, amem_journal, journal_add)
+      const segs = dp.split(/[_-]+/).filter(Boolean);
+      if (segs.length >= 3) {
+        for (let i = 0; i + 1 < segs.length; i++) add(`${segs[i]}_${segs[i + 1]}`);
+      }
+      for (const seg of segs) {
+        add(seg);
+        const sub = seg.split(CAMEL_DIGIT).filter(Boolean);
+        if (sub.length > 1) for (const p of sub) add(p);
+      }
     }
   }
 }
@@ -165,11 +168,66 @@ export interface Hit {
 
 const CONF: Record<string, number> = { verified: 1, inferred: 0.75, unverified: 0.5 };
 const K1 = 1.2, B = 0.75;
+// Coverage-gate parameters: tighter TF saturation (max 1.5x) and a virtual background corpus prior
+// (max(20, 25% of N)) prevent IDF collapse on tiny or homogeneous vaults while filtering noise on large vaults.
+const K1_COV = 0.5;
+const COV_PRIOR_N = 20;
+const COV_MIN_UNITS = 3;
+const COV_LONG_UNITS = 4;
+const COV_MIN_MATCHED_LONG = 1.5;
+const COV_MIN_RATIO = 0.3;
+const COV_MAX_REQ_UNITS = 2.3;
 // Recent journals carry handoff state. Capped so a better topic match still wins: +20% when new, fading to 0 at 30 days.
 const JOURNAL_RECENT_BOOST = 0.2, JOURNAL_RECENT_DAYS = 30;
 const DAY_MS = 86_400_000;
 // A replacement's title often names only the last step; the titles it replaced keep the topic findable.
 const CHAIN_TITLES = 8;
+
+interface AsciiUnit {
+  raw: string;
+  /** Emitted atomic sub-parts (len >= 2) when the word is a compound identifier. */
+  leaves: string[];
+  /** Total atomic split parts (excluding stripped file extensions), used to score partial matches. */
+  parts: number;
+}
+
+/** Split a raw ASCII word into atomic leaf parts aligned with emitCompoundAscii() for coverage accounting. */
+function splitAsciiLeaves(raw: string, extensions: Set<string>): { leaves: string[]; parts: number } {
+  const rawLow = raw.toLowerCase();
+  const all = new Set<string>();
+  const leaves: string[] = [];
+  const push = (tok: string) => {
+    const t = tok.toLowerCase();
+    if (!t || extensions.has(t) || all.has(t)) return;
+    all.add(t);
+    if (t.length >= 2) leaves.push(t);
+  };
+  for (const sp of raw.split('/').filter(Boolean)) {
+    for (const dp of sp.split('.').filter(Boolean)) {
+      const dpLow = dp.toLowerCase();
+      if (extensions.has(dpLow)) continue;
+      const segs = dp.split(/[_-]+/).filter(Boolean);
+      // Keep dot-segment intact (e.g. gpt-6, 2-sol) when splitting on _/- would drop a 1-char piece emitCompoundAscii never emits.
+      if (segs.length > 1 && dpLow !== rawLow && segs.some((s) => s.length < 2)) {
+        push(dp);
+        continue;
+      }
+      for (const seg of segs) {
+        const segLow = seg.toLowerCase();
+        const sub = seg.split(CAMEL_DIGIT).filter(Boolean);
+        // Keep hyphen/dot sub-segment intact (e.g. c1, c3, python3, ocrv6) when camel/digit split would drop 1-char pieces.
+        if (sub.length > 1 && segLow !== rawLow && sub.some((p) => p.length < 2)) {
+          push(seg);
+        } else if (sub.length > 1) {
+          for (const p of sub) push(p);
+        } else {
+          push(seg);
+        }
+      }
+    }
+  }
+  return { leaves, parts: all.size };
+}
 
 /** project id → its searchable names: the id, its parts (Alpha-LED → alpha, led) and the card's aliases (阿尔法) */
 function projectNames(pool: MemRecord[]): Map<string, string> {
@@ -262,8 +320,17 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
   });
   const N = docs.length || 1;
   const avg = docs.reduce((s, d) => s + d.len, 0) / N || 1;
-  const df = new Map<string, number>();
-  for (const t of qTokens) df.set(t, docs.filter((d) => d.tf.has(t)).length);
+  const dfMap = new Map<string, number>();
+  const idfMap = new Map<string, number>();
+  const nEff = N + Math.max(COV_PRIOR_N, N * 0.25);
+  const idfCovMap = new Map<string, number>();
+  const idfCovDefault = Math.log(1 + (nEff + 0.5) / 0.5);
+  for (const t of qTokens) {
+    const dft = docs.filter((d) => d.tf.has(t)).length;
+    dfMap.set(t, dft);
+    idfMap.set(t, Math.log(1 + (N - dft + 0.5) / (dft + 0.5)));
+    idfCovMap.set(t, Math.log(1 + (nEff - dft + 0.5) / (dft + 0.5)));
+  }
   const qSet = new Set(qTokens);
   const qStrong = qTokens.filter((t) => !CJK_CHAR.test(t));
   const qHasStrong = qStrong.length > 0;
@@ -273,26 +340,66 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
   const clauses = q.text.trim().split(/\s+/);
   const qClauses = clauses.map((c) => [...new Set(tokenize(c).filter((t) => !CJK_CHAR.test(t) && !extensions.has(t)))])
     .filter((cs) => cs.length > 0);
+  // Only CJK bigrams and standalone ASCII words count as repeated core terms across clauses;
+  // shared sub-parts of distinct compound identifiers (e.g. "related" in select_related + prefetch_related) do not.
   const repeated = new Set<string>(), seen = new Set<string>();
-  for (const t of qClauses.flat()) {
-    if (seen.has(t)) repeated.add(t);
-    seen.add(t);
+  for (const c of clauses) {
+    const cToks = new Set<string>();
+    for (const run of c.match(CJK) ?? []) {
+      for (let i = 0; i + 1 < run.length; i++) cToks.add(run.slice(i, i + 2));
+    }
+    for (const w of c.replace(CJK, ' ').match(ASCII_RUN) ?? []) {
+      const low = w.toLowerCase();
+      if (!extensions.has(low)) cToks.add(low);
+    }
+    for (const t of cToks) {
+      if (seen.has(t)) repeated.add(t);
+      seen.add(t);
+    }
   }
+  // Decompose query into semantic units (1 ASCII word = 1 unit; 2 CJK chars = 1 unit) for coverage gating.
+  const asciiUnits: AsciiUnit[] = [];
+  const seenAscii = new Set<string>();
+  for (const rw of words) {
+    const low = rw.toLowerCase();
+    if (extensions.has(low) || seenAscii.has(low)) continue;
+    seenAscii.add(low);
+    const { leaves, parts } = splitAsciiLeaves(rw, extensions);
+    asciiUnits.push({ raw: low, leaves, parts });
+  }
+  const cjkRuns = (q.text.match(CJK) ?? []).filter((r) => r.length >= 2);
+  const totalUnits = asciiUnits.length + cjkRuns.reduce((sum, r) => sum + r.length / 2, 0);
+  let idealCoverage = 0;
+  if (totalUnits >= COV_MIN_UNITS) {
+    for (const u of asciiUnits) idealCoverage += idfCovMap.get(u.raw) ?? idfCovDefault;
+    for (const run of cjkRuns) {
+      const charIdeal = new Float64Array(run.length);
+      for (let i = 0; i + 1 < run.length; i++) {
+        const w = idfCovMap.get(run.slice(i, i + 2)) ?? idfCovDefault;
+        if (w > charIdeal[i]) charIdeal[i] = w;
+        if (w > charIdeal[i + 1]) charIdeal[i + 1] = w;
+      }
+      for (let i = 0; i < run.length; i++) idealCoverage += charIdeal[i] * 0.5;
+    }
+  }
+  const reqEffUnits = Math.min(COV_MIN_RATIO * totalUnits, COV_MAX_REQ_UNITS);
+
   const hits: Hit[] = [];
   for (const d of docs) {
     let s = 0;
     let strongMatched = 0;
     let weakMatched = 0;
+    const lenNorm = 1 - B + (B * d.len) / avg;
     for (const t of qTokens) {
       const f = d.tf.get(t);
       if (!f) continue;
       const weak = CJK_CHAR.test(t);
       if (weak) weakMatched++;
       else strongMatched++;
-      const idf = Math.log(1 + (N - df.get(t)! + 0.5) / (df.get(t)! + 0.5));
+      const idf = idfMap.get(t)!;
       // single CJK characters only break ties; bigrams and words carry the match
       const w = weak ? 0.2 : repeated.has(t) ? 1.6 : 1;
-      s += (w * idf * f * (K1 + 1)) / (f + K1 * (1 - B + (B * d.len) / avg));
+      s += (w * idf * f * (K1 + 1)) / (f + K1 * lenNorm);
     }
     if (s <= 0) continue;
     // noise gate 1: reject hits that only match incidental single CJK chars (unless a short CJK-only query matched every char)
@@ -304,9 +411,91 @@ export async function search(cfg: Config, q: Query, all?: MemRecord[]): Promise<
       // Overlapping fragments from the same clause are correlated. Keep exact technical identifiers intact.
       if (matched && matched < strongMatched && !compounds.some((w) => d.tf.has(w))) s *= Math.sqrt(matched / strongMatched);
     }
+    // noise gate 2 + 3: unit-level BM25 query coverage gate for non-short queries (totalUnits >= 3).
+    // Short queries (1-2 words or <=5 CJK chars) bypass coverage so high-recall short lookups stay intact.
+    let hasRareHeadAnchor = false;
+    if (totalUnits >= COV_MIN_UNITS && idealCoverage > 0) {
+      const covScore = (t: string, weight = 1) => {
+        const f = d.tf.get(t);
+        if (!f) return 0;
+        return (weight * (idfCovMap.get(t) ?? idfCovDefault) * f * (K1_COV + 1)) / (f + K1_COV * lenNorm);
+      };
+      let ach = 0;
+      let matchedUnits = 0;
+      let asciiFull = 0;
+      const usedPartial = new Set<string>();
+      for (const u of asciiUnits) {
+        const rw = repeated.has(u.raw) ? 1.6 : 1;
+        if (d.tf.has(u.raw)) {
+          matchedUnits += 1;
+          asciiFull++;
+          ach += covScore(u.raw, rw);
+        } else if (u.parts > 1 && u.leaves.length > 0) {
+          const hit = u.leaves.filter((p) => d.tf.has(p));
+          if (hit.length === u.parts) {
+            // All atomic parts matched (e.g. "05-08" matching "05–08")
+            matchedUnits += 1;
+            asciiFull++;
+            ach += hit.reduce((sum, p) => sum + covScore(p, rw), 0) / hit.length;
+          } else if (hit.length > 0) {
+            // Strict partial compound match (e.g. "off" in CrashLoopBackOff): deduplicated & quadratically discounted
+            const fresh = hit.filter((p) => !usedPartial.has(p));
+            for (const p of fresh) usedPartial.add(p);
+            if (fresh.length > 0) {
+              const frac = fresh.length / u.parts;
+              matchedUnits += frac * 0.5;
+              ach += (fresh.reduce((sum, p) => sum + covScore(p), 0) / u.parts) * frac;
+            }
+          }
+        }
+      }
+      for (const run of cjkRuns) {
+        const charAch = new Float64Array(run.length);
+        const seenInRun = new Set<string>();
+        for (let i = 0; i + 1 < run.length; i++) {
+          const bg = run.slice(i, i + 2);
+          if (seenInRun.has(bg)) continue;
+          const sc = covScore(bg, repeated.has(bg) ? 1.6 : 1);
+          if (sc > 0) {
+            seenInRun.add(bg);
+            if (sc > charAch[i]) charAch[i] = sc;
+            if (sc > charAch[i + 1]) charAch[i + 1] = sc;
+          }
+        }
+        for (let i = 0; i < run.length; i++) {
+          if (charAch[i] > 0) {
+            ach += charAch[i] * 0.5;
+            matchedUnits += 0.5;
+          }
+        }
+      }
+      // Rare head-entity anchor: when every ASCII identifier in the query matched fully and at least one
+      // rare non-numeric identifier lives in this record's title/tags/chainTitles, preserve recall even if
+      // the surrounding Chinese symptom words were paraphrased (e.g. "Tailscale 跨网段打洞失败").
+      const rareDfLimit = Math.max(8, N * 0.04);
+      if (asciiUnits.length >= 1 && asciiFull === asciiUnits.length) {
+        const rareUnits = asciiUnits.filter(
+          (u) => u.raw.length >= 3 && !/^\d+$/.test(u.raw) && (dfMap.get(u.raw) ?? 0) <= rareDfLimit,
+        );
+        if (rareUnits.length > 0) {
+          const dm = d.r.meta;
+          const headToks = new Set(tokenize([dm.title, ...(dm.tags ?? []), dm.applies_to ?? '', chainTitles(d.r, byId)].join(' ')));
+          hasRareHeadAnchor = rareUnits.some(
+            (u) => headToks.has(u.raw) || (u.parts > 1 && u.leaves.length === u.parts && u.leaves.every((p) => headToks.has(p))),
+          );
+        }
+      }
+      if (!hasRareHeadAnchor) {
+        if (totalUnits >= COV_LONG_UNITS && matchedUnits < COV_MIN_MATCHED_LONG) continue;
+        if (asciiUnits.length >= 2 && asciiFull === 0 && matchedUnits < 3) continue;
+        if (totalUnits >= COV_LONG_UNITS && asciiFull === 0 && asciiUnits.some((u) => u.raw.length >= 3) && matchedUnits < 2.5) continue;
+        const effUnits = (ach / idealCoverage) * totalUnits;
+        if (effUnits < reqEffUnits) continue;
+      }
+    }
+    // one weak clause of a multi-topic query is not a match (unless anchored by a rare title/head entity)
+    if (!hasRareHeadAnchor && qClauses.length >= 2 && qStrong.length >= 5 && strongMatched < 2 && matched < 2) continue;
     const m = d.r.meta;
-    // one weak clause of a long multi-topic query is not a match
-    if (qClauses.length >= 2 && qStrong.length >= 5 && strongMatched < 2 && matched < 2) continue;
     s *= CONF[m.confidence ?? 'verified'] ?? 1;
     if (m.status === 'proposed') s *= 0.5;
     if (m.kind === 'journal') {
